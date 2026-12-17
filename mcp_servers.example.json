@@ -1,0 +1,21 @@
+[
+  {
+    "name": "cdp",
+    "transport": "stdio",
+    "command": "python",
+    "args": ["/home/cdsw/cai_mcp_chatbot/mcp_server.py"],
+    "env": {},
+    "enabled": true,
+    "require_knox": true
+  },
+  {
+    "name": "cdp_app",
+    "transport": "http",
+    "url": "https://cdp-mcp.<cai-domain>/mcp",
+    "headers": {"Authorization": "Bearer ${CAI_APP_API_KEY}"},
+    "knox_header": "X-Knox-Token",
+    "enabled": false,
+    "require_knox": true,
+    "allowed_tools": []
+  }
+]

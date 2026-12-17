@@ -1,0 +1,12 @@
+# 로컬 환경 / 빌드
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+.mcp_chats/
+
+# 환경마다 다르거나 비밀인 파일 (git에 올리지 않음)
+deploy/app.env
+deploy/.cai_api_key
+*.pem
+certs/

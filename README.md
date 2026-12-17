@@ -1,0 +1,53 @@
+# CDP 자연어 분석 챗봇 (Cloudera AMP)
+
+Cloudera AI Inference의 LLM이 **MCP 도구**(Impala/Iceberg · Atlas · Ranger · OpenSearch)로 데이터를 찾아 답합니다. 조회는 **로그인 사용자의 Knox 권한** 안에서만 이루어집니다.
+
+```
+브라우저 ─(CAI SSO)─▶ launch_app.py → app.py (Flask, CAI Application)
+                         ├─ LLM: AI Inference (KServe /openai/v1, CDP 토큰 자동 갱신)
+                         ├─ MCP: mcp_server.py (질문마다 stdio로 실행, 사용자 Knox 토큰 전달)
+                         │        └─ Knox ─▶ Impala(Iceberg) · Atlas · Ranger · OpenSearch
+                         ├─ 온톨로지: 로그인 후 첫 질문에서 Atlas 태그·용어집·테이블을 한 번 읽어 로그아웃할 때까지 사용
+                         └─ 이력: 로컬 JSON + Iceberg 테이블 (turns / conversations / instructions)
+```
+
+## 주요 기능
+- **온톨로지 우선 해석**: Atlas 분류(태그)·용어집·태그된 테이블/컬럼과 "업무 지시"를 LLM 지시에 넣습니다. 온톨로지에 있는 테이블이면 DB/테이블 목록 조회 없이 바로 SQL을 씁니다.
+- **Knox 사용자 인증**: 로그인 계정으로 Knox 토큰을 자동 발급합니다(SSO 쿠키 → 서비스 계정 doAs → 비밀번호). 다른 사용자 토큰으로 바꿔 권한을 시험할 수 있습니다.
+- **진행 단계**: `🧭 온톨로지 › 🗄 테이블 ×3 › 📊 데이터 › ⟨/⟩ SQL › 상세`처럼 보이고, 각 단계를 누르면 결과가 펼쳐집니다. SQL 칸에서는 결과를 만든 쿼리를 따로 보여 줍니다.
+- **결과**: 표 / 막대 / 선 차트 전환. 엑셀(차트 포함) · 워드 · 파워포인트(편집 가능한 차트) · CSV로 내려받을 수 있습니다.
+- **관리자 설정**: 프로젝트 owner와 admin만 볼 수 있습니다. 모델, MCP, 서비스 주소, 온톨로지, Knox, Iceberg, 업무 지시문, 전체 채팅 기록을 관리합니다. 대부분 **재시작 없이** 바로 반영됩니다.
+
+## AMP로 배포 (git)
+1. 이 폴더를 git 저장소(사내 GitLab/GitHub 등)에 push합니다.
+2. CAI Workbench → **AMPs** → (카탈로그에 없으면) **New Project → AMPs 탭 → Git URL** 입력.
+3. 환경변수 입력란이 나옵니다. 비워 둬도 되고, 나중에 관리자 설정에서 넣어도 됩니다(→ [docs/CONFIGURATION.md](docs/CONFIGURATION.md)).
+4. AMP가 두 단계를 실행합니다: ① 패키지 설치 세션 ② `자연어 분석 챗봇` 앱 시작 (Python 3.12 런타임).
+5. 사설 CA를 쓰는 클러스터라면 CA 파일을 프로젝트에 올리고(예: `certs/cluster_ca.pem`), 프로젝트 환경변수 `CA_BUNDLE`에 경로를 넣은 뒤 앱을 재시작합니다.
+6. [배포 후 확인 순서](docs/CONFIGURATION.md#6-배포-후-확인-순서)대로 점검합니다.
+
+> 앱 서브도메인은 `data-assistant`입니다. 같은 워크스페이스에 이미 있으면 `.project-metadata.yaml`의 `subdomain`을 바꾸세요.
+
+## 파일
+| 파일 | 내용 |
+|---|---|
+| `.project-metadata.yaml` | AMP 정의 (런타임, 환경변수, 설치·앱 작업) |
+| `amp/install_dependencies.py` | AMP 1단계: 패키지 설치 |
+| `launch_app.py` | 앱 시작. 필요하면 패키지를 설치하고, CAI 커널의 출력 스트림 문제를 피해 `app.py`를 실행합니다 |
+| `app.py` | 챗봇 (UI + agent loop + MCP client + 온톨로지 + Iceberg 이력 + 내보내기) |
+| `mcp_server.py` | 통합 MCP 서버 (Impala/Iceberg · Atlas · Ranger · OpenSearch, Knox 인증) |
+| `docs/CONFIGURATION.md` | **환경변수 · 관리자 설정 · 사용자 입력 정리** |
+| `deploy/deploy_cai.py` | (선택) AMP 없이 CAI API로 기존 프로젝트의 `src/`에 올리고 앱을 배포·재시작 |
+| `tests/` | 로컬 테스트 (가짜 LLM·Knox·Atlas) |
+
+## 로컬 개발 (`uv`)
+```bash
+uv sync
+for t in unit_test smoke_test knox_issue_test http_mcp_test iceberg_sql_test ontology_test; do uv run python tests/$t.py; done
+LOCAL_DEV_USER=me ADMIN_USERS=me DATA_DIR=./.mcp_chats uv run python app.py   # http://127.0.0.1:8090
+```
+
+## 알려진 제약
+- AI Inference용 CDP 토큰은 1시간짜리입니다. 관리자 설정에서 인증 방식을 `cdp_access_key`로 두면 자동으로 갱신합니다.
+- Knox `cdp-proxy-token`은 사용자가 ACL에 없으면 403입니다. 지금 OpenSearch가 이 상태라 Knox 관리자의 조치가 필요합니다.
+- 온톨로지는 태그가 붙은 테이블만 읽는 것이 기본입니다. CDP Atlas에서 Iceberg 테이블은 `hive_table`로 등록됩니다.
