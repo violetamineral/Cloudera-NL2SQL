@@ -35,7 +35,7 @@ Cloudera AI Inference의 LLM이 **MCP 도구**(Impala/Iceberg · Atlas · Ranger
 | `amp/install_dependencies.py` | AMP 1단계: 패키지 설치 |
 | `launch_app.py` | 앱 시작. 필요하면 패키지를 설치하고, CAI 커널의 출력 스트림 문제를 피해 `app.py`를 실행합니다 |
 | `app.py` | 챗봇 (UI + agent loop + MCP client + 온톨로지 + Iceberg 이력 + 내보내기) |
-| `mcp_server.py` | 통합 MCP 서버 (Impala/Iceberg · Atlas · Ranger · OpenSearch, Knox 인증) |
+| `mcp_server.py` | 통합 MCP 서버 (Impala/Iceberg · Atlas · Ranger · OpenSearch, Knox 인증) ( 설명→ [docs/CLOUDERA_MCP.md](docs/CLOUDERA_MCP.md))|
 | `docs/CONFIGURATION.md` | **환경변수 · 관리자 설정 · 사용자 입력 정리** |
 | `deploy/deploy_cai.py` | (선택) AMP 없이 CAI API로 기존 프로젝트의 `src/`에 올리고 앱을 배포·재시작 |
 | `tests/` | 로컬 테스트 (가짜 LLM·Knox·Atlas) |
