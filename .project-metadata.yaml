@@ -5,8 +5,8 @@ description: >-
   Atlas의 분류 태그·용어집을 온톨로지로 읽어 질문 해석에 쓰고, 대화 이력은 Iceberg 테이블에 쌓습니다.
 author: Cloudera SE
 specification_version: 1.0
-prototype_version: 1.0
-date: "2026-12-17"
+prototype_version: 1.1
+date: "2026-12-24"
 
 # 프로젝트를 만들 때 입력받는 값입니다. 앱이 처음 뜰 때의 기본값이고,
 # 대부분은 앱의 '관리자 설정' 화면에서도 바꿀 수 있습니다 (docs/CONFIGURATION.md 참고).

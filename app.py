@@ -1117,7 +1117,15 @@ ONTO_GUIDE = """[온톨로지 사용 규칙]
 - 질문의 용어는 비즈니스 용어·태그로 해석해 대상 테이블과 컬럼을 정하세요. 업무 지시는 반드시 지키세요.
 - 여기 나온 테이블·컬럼은 DB/테이블 목록이나 구조 조회 없이 바로 SQL을 작성하세요.
 - 온톨로지에 없는 것만 먼저 온톨로지 검색(atlas_search)으로 찾고, Impala 구조 조회(impala_describe_table)는 마지막 수단으로 최소한만 쓰세요.
-- 데이터 값 조회(impala_execute_query)는 가능하면 한 번에 끝내세요."""
+- 데이터 값 조회(impala_execute_query)는 가능하면 한 번에 끝내세요.
+- SQL의 컬럼과 조건값은 컬럼 설명(description)과 코드값을 근거로 고르세요. 이름만 보고 짐작하지 마세요.
+- 맞는 테이블이 없으면 DB 목록을 뒤지기 전에 atlas_table_metadata에 업무 낱말을 넣어 찾고, 없으면 비슷한 말(예: 예금 → 예수금, 잔고)로 다시 찾으세요.
+- 고객·계좌·직원별 집계는 이름이 아니라 고유 번호(예: cust_no, acnt_no)로 GROUP BY 하고 이름은 함께 표시하세요. 이름만으로 묶으면 동명이인이 합쳐집니다.
+- 금액·건수 같은 숫자는 이번 질문에서 조회한 결과만 쓰세요. 앞 대화의 숫자를 다시 쓰거나 암산하지 마세요.
+- SQL의 출력 컬럼에는 항상 한글 별칭을 백틱으로 붙이세요. 이름은 ① 컬럼 설명(description)의 이름 부분(코드값·단위·부연 설명은 빼기), ② 설명이 없으면 업무 지시·비즈니스 용어·분류 태그의 한글 이름 순으로 정합니다. 예: o.org_nm AS `지점명`, SUM(t.cmsn) AS `수탁수수료 합계`. 집계는 이름 뒤에 합계·평균·건수처럼 붙이고, ORDER BY 에는 별칭 대신 원래 식을 쓰세요.
+- 질문이 여러 가지를 물으면(예: 총액과 가장 많은 곳, 적은 곳) 답변 첫 문장에서 각각의 이름과 값을 단위와 함께 모두 답하고, 필요할 때만 표를 덧붙이세요. 표만 보여 주고 끝내지 마세요. 금액은 소수점 아래 0을 빼고, 문장에서는 58,004원처럼 단위를 붙이세요. 표 안의 값에는 원·건·명 같은 단위를 붙이지 말고 숫자만 쓰세요.
+- 총액과 항목별 값을 함께 물으면 표의 값을 직접 더하지 말고, 항목별 GROUP BY 쿼리에 SUM(SUM(값)) OVER () AS `전체 합계` 를 넣어 총액도 조회하세요. 전체 합계 열은 답변 표에서 빼세요.
+- Impala에는 KEEP (DENSE_RANK ...) 문법이 없습니다. 가장 많은 곳과 적은 곳은 GROUP BY 결과를 정렬해 찾으세요."""
 INTERNAL_TOOLS = {"atlas_build_context"}           # LLM에게는 주지 않는 도구
 EXPLORE_TOOLS = {"impala_list_databases", "impala_list_tables"}  # 온톨로지에 테이블이 있으면 숨김
 
@@ -1146,7 +1154,8 @@ def format_atlas_ctx(d: dict, c: dict):
         ncols += len(cols)
         if cols:
             head += "\n  컬럼: " + ", ".join(f"{x.get('name')} {x.get('type') or ''}".strip() + (f"({x['comment']})" if x.get("comment") else "") +
-                                         (f"[{','.join(x['tags'])}]" if x.get("tags") else "") for x in cols)
+                                         (f"[{','.join(x['tags'])}]" if x.get("tags") else "") +
+                                         (f"<용어 {', '.join(x['meanings'])}>" if x.get("meanings") else "") for x in cols)
         tables.append(head)
     parts = []
     for title, lines in (("업무 지시", instr), ("비즈니스 용어", terms), ("분류 태그", tags), ("테이블", tables)):
@@ -1173,7 +1182,7 @@ async def load_ontology(route, ctxinfo, emit, force=False):
     with _LOCK:
         saved = (holder() or {}).get("atlas_ctx")
     fresh = saved and time.time() - (saved.get("built_at") or 0) < float(c.get("max_age_hours") or 12) * 3600
-    if saved and fresh and not force and saved.get("knox_user") == knox_user and saved.get("text") is not None:
+    if saved and fresh and not force and saved.get("knox_user") == knox_user and saved.get("text") is not None and saved.get("v") == 2:
         emit({"kind": "ctx", "cached": True, "stats": saved.get("stats") or {}, "built_at": saved.get("built_at")})
         return saved["text"], saved.get("stats") or {}
     hit = next((v for v in route.values() if v[1] == "atlas_build_context"), None)
@@ -1198,10 +1207,99 @@ async def load_ontology(route, ctxinfo, emit, force=False):
     with _LOCK:
         h = holder()
         if h is not None:
-            h["atlas_ctx"] = {"text": text, "stats": stats, "built_at": time.time(), "knox_user": knox_user}
+            h["atlas_ctx"] = {"text": text, "stats": stats, "built_at": time.time(), "knox_user": knox_user, "v": 2}
             _save(user)
     emit({"kind": "ctx", "cached": False, "stats": stats, "built_at": time.time(), "preview": text[:3000]})
     return text, stats
+
+
+async def load_table_meta(route, messages, c, ctxinfo=None):
+    """이번 질문과 관련된 테이블·컬럼 설명을 Atlas에서 읽습니다 (태그가 없어도). → (text, stats, DB 이름으로 찾았는지)
+    질문에 적힌 DB → 최근 대화에 나온 DB → 질문 낱말이 컬럼 설명과 맞는 DB 순서로 찾습니다."""
+    hit = next((v for v in route.values() if v[1] == "atlas_table_metadata"), None)
+    if not hit or not c.get("enabled"):
+        return "", {}, False
+
+    async def ask(q):
+        try:
+            r = await hit[0].call_tool("atlas_table_metadata", {"question": q[:1500]})
+            raw = "\n".join(getattr(x, "text", "") for x in r.content if getattr(x, "type", "") == "text")
+            return json.loads(raw) if raw.strip().startswith("{") else {}
+        except Exception as e:  # noqa: BLE001
+            log.warning("table meta failed: %s", scrub(str(e))[:200])
+            return {}
+    question = messages[-1]["content"]
+    got = [await ask(question)]
+    if not got[0].get("by_name"):
+        recent = "\n".join(str(m.get("content") or "") for m in messages[1:-1][-4:])
+        names = re.findall(r"(?<![A-Za-z0-9_.])([A-Za-z][A-Za-z0-9_]+\.[A-Za-z][A-Za-z0-9_]+)", recent) or \
+            re.findall(r"(?<![A-Za-z0-9_.])([A-Za-z][A-Za-z0-9]*_[A-Za-z0-9_]+)", recent)
+        with _LOCK:  # 답변 글에 DB 이름이 없어도, 이 대화에서 쓰던 DB를 기억해 둡니다
+            used_db = list((_load(ctxinfo["user"]).get(ctxinfo["conv_id"]) or {}).get("meta_db") or []) if ctxinfo else []
+        for q in (" ".join(list(dict.fromkeys(reversed(names)))[:3]), " ".join(used_db)):
+            prev = await ask(q) if q else {}
+            if prev.get("by_name"):
+                got = [prev] + got
+                break
+    tables = {}
+    for d in got:
+        for t in d.get("tables") or []:
+            tables.setdefault(t.get("qualifiedName"), t)
+    if not tables:
+        return "", {}, False
+    dbs = list(dict.fromkeys(str(q or "").split(".")[0] for q in tables))[:2]
+    with _LOCK:
+        conv = _load(ctxinfo["user"]).get(ctxinfo["conv_id"]) if ctxinfo else None
+        if conv is not None and conv.get("meta_db") != dbs:
+            conv["meta_db"] = dbs
+            _save(ctxinfo["user"])
+    text, stats = format_atlas_ctx({"tables": list(tables.values())}, {**c, "max_chars": 20000})
+    return text, stats, bool(got[0].get("by_name"))
+
+
+META_TOOLS = {"whoami", "impala_list_databases", "impala_list_tables", "impala_describe_table"}  # 값이 아닌 구조만 보는 도구
+AMOUNT = re.compile(r"\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?\s*(?:원|%|억|만\s*원|건|명|주|달러)")
+MUST_QUERY = ("방금 답변에는 이번 질문에서 조회하지 않은 숫자가 들어 있습니다. 앞 대화의 숫자를 다시 쓰거나 암산·추정하지 말고, "
+              "지금 impala_execute_query 같은 조회 도구로 실제 값을 확인한 뒤 답을 다시 작성하세요. "
+              "합계·평균·건수도 SQL로 계산하세요. 조회할 수 없으면 숫자를 쓰지 말고 이유를 설명하세요. 이 지시는 답변에서 언급하지 마세요.")
+
+
+LEFT_OUT = ("방금 답변에 이번에 조회한 값이 빠져 있습니다: %s. 질문에서 물은 값이면 단위와 함께 답변 첫 문장에 넣고, 나머지 내용과 표는 유지해 최종 답변을 다시 작성하세요. "
+            "질문과 관계없는 값이면 답변을 그대로 다시 쓰세요. 이 지시는 답변에서 언급하지 마세요.")
+
+
+def _single_values(result: dict) -> dict:
+    """한 행짜리 조회 결과(총액, 건수 등)의 숫자 → {컬럼: 값}. 답변에서 빠지기 쉬워 따로 기억한다."""
+    p = (result.get("previews") or [{}])[0]
+    rows = p.get("rows") or []
+    if len(rows) != 1 or len(p.get("columns") or []) > 4:
+        return {}
+    return {c: str(v) for c, v in rows[0].items() if re.fullmatch(r"-?\d[\d,]*(?:\.\d+)?", str(v).strip())}
+
+
+def _left_out(answer: str, values: dict) -> list:
+    """values 중 답변에 나오지 않는 것. 반올림해 쓸 수 있어 정수 부분만 비교한다."""
+    text, out = answer.replace(",", ""), []
+    for c, v in values.items():
+        n = v.replace(",", "").strip().lstrip("-").split(".")[0]
+        if n.strip("0") and not re.search(r"(?<![\d.])" + n + r"(?!\d)", text):
+            out.append(f"{c} = {v}")
+    return out
+
+
+def _header_note(sql: str, result: dict) -> str:
+    """조회 결과의 머리글이 영문이면 답변 표에서는 한글 이름을 쓰게 한다."""
+    cols = [c for c in ((result.get("previews") or [{}])[0].get("columns") or []) if re.fullmatch(r"[A-Za-z_][\x20-\x7e]*", c)]
+    if not cols or not re.match(r"\s*(?:select|with)\b", sql or "", re.I):
+        return ""
+    return ("\n\n[표시 규칙] 영문 머리글: " + ", ".join(cols[:20]) + ". 답변 표의 머리글은 컬럼 설명, 없으면 업무 지시·비즈니스 용어·태그의 한글 이름으로 바꿔 쓰세요. "
+            "이 이유로 다시 조회하지는 마세요.")
+
+
+def _needs_query(answer: str, used: set, tools: list) -> bool:
+    """이번 질문에서 데이터 조회가 한 번도 성공하지 않았는데 답변에 값이 있으면 True."""
+    looked = {t for t in used if t not in META_TOOLS and not t.startswith("atlas_")}
+    return bool(tools) and not looked and bool(AMOUNT.search(answer or ""))
 
 
 async def run_agent(trace_id, messages, servers, knox_token, knox_warn, ctxinfo=None):
@@ -1210,15 +1308,27 @@ async def run_agent(trace_id, messages, servers, knox_token, knox_warn, ctxinfo=
     max_chars = int(cfg.get("tool_result_chars") or 20000)
     async with AsyncExitStack() as stack:
         tools, route = await mcp_connect_all(stack, servers, knox_token, knox_warn, emit)
-        onto, ostats = await load_ontology(route, ctxinfo, emit) if route else ("", {})
+        held = []  # 온톨로지 단계는 관련 테이블까지 읽은 뒤 한 번에 보여 줍니다
+        onto, ostats = await load_ontology(route, ctxinfo, lambda s: held.append(s) if s["kind"] == "ctx" else emit(s)) if route else ("", {})
+        meta, mstats, named = await load_table_meta(route, messages, get_settings()["atlas_ctx"], ctxinfo) if route else ("", {}, False)
+        for s in held:
+            if meta:
+                st = s.get("stats") or {}
+                s = {**s, "stats": {**st, **{k: (st.get(k) or 0) + (mstats.get(k) or 0) for k in ("tables", "columns")}},
+                     "preview": (meta[:3000] + "\n\n" + (s.get("preview") or ""))[:6000]}
+            emit(s)
         if onto:
             messages[0]["content"] += "\n\n" + ONTO_GUIDE + "\n\n[온톨로지 · 업무 지시 (Atlas)]\n" + onto
-        hide = set(INTERNAL_TOOLS) | (EXPLORE_TOOLS if onto and ostats.get("tables") and
+        if meta:
+            messages[0]["content"] += "\n\n[이번 질문과 관련된 테이블 · 컬럼 설명 (Atlas)] 괄호 안이 컬럼 설명과 코드값입니다\n" + meta
+        hide = set(INTERNAL_TOOLS) | (EXPLORE_TOOLS if meta and named and
                                       get_settings()["atlas_ctx"].get("hide_explore_tools", True) else set())
         tools = [t for t in tools if route[t["function"]["name"]][1] not in hide]
         if not tools:
             messages[0]["content"] += "\n\n(지금은 사용할 수 있는 도구가 없습니다. 데이터 조회가 필요하면 이유를 설명하세요.)"
         rounds = int(cfg.get("max_tool_rounds") or 8)
+        used, nudged = set(), False  # 이번 질문에서 성공한 도구, 조회를 한 번 재촉했는지
+        singles, draft = {}, None  # 한 행짜리 조회 값, 값이 빠져 다시 쓰게 한 답변
         for i in range(rounds + 1):
             if _cancelled(trace_id):
                 return
@@ -1238,7 +1348,18 @@ async def run_agent(trace_id, messages, servers, knox_token, knox_warn, ctxinfo=
             if not calls:
                 thoughts, answer = _split_thoughts((msg.get("reasoning_content") and f"<think>{msg['reasoning_content']}</think>" or "")
                                                    + (msg.get("content") or ""))
-                emit({"kind": "final", "thoughts": thoughts, "answer": answer or "(빈 응답)"})
+                if not last and not nudged and _needs_query(answer, used, tools):
+                    nudged = True
+                    log.info("unverified number, asking for a query %s", trace_id[:8])
+                    messages += [{"role": "assistant", "content": answer}, {"role": "user", "content": MUST_QUERY}]
+                    continue
+                lost = _left_out(answer, singles) if draft is None and not last and answer else []
+                if lost:
+                    draft = answer
+                    log.info("answer left out %d value(s) %s", len(lost), trace_id[:8])
+                    messages += [{"role": "assistant", "content": answer}, {"role": "user", "content": LEFT_OUT % ", ".join(lost[:6])}]
+                    continue
+                emit({"kind": "final", "thoughts": thoughts, "answer": answer or draft or "(빈 응답)"})
                 return
             messages.append({"role": "assistant", "content": msg.get("content") or "", "tool_calls": calls})
             for tc in calls:
@@ -1270,10 +1391,14 @@ async def run_agent(trace_id, messages, servers, knox_token, knox_warn, ctxinfo=
                             raise
                         text, failed = json.dumps({"error": f"도구 실행 실패: {e}"}, ensure_ascii=False), True
                 result = _parse_tool_output(text)
+                if not failed and not result.get("error"):
+                    used.add(real)
+                    if sql:
+                        singles.update(_single_values(result))
                 emit({"kind": "tool", "name": real, "agent": srv_name, "sql": _short(sql, 4000), "result": result,
                       "files": [], "failed": failed or bool(result.get("error"))})
                 messages.append({"role": "tool", "tool_call_id": tc.get("id") or fq, "name": fq,
-                                 "content": scrub(text)[:max_chars]})
+                                 "content": scrub(text)[:max_chars] + ("" if failed else _header_note(sql, result))})
 
 
 def _run_thread(trace_id, messages, servers, knox_token, knox_warn, ctxinfo=None):
@@ -2865,6 +2990,53 @@ details.instr .ib{padding:0 14px 14px}details.instr textarea{width:100%;min-heig
 .me .uname{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.logout{text-decoration:none}
 body.nohist .convs>*{display:none}body.nouser .me,body.nouser .uonly{display:none}
 @media(max-width:800px){aside{position:fixed;z-index:5;height:100%}}
+/* ==== Ontology Manager 와 공통 톤: 상단 네이비 바, 밝은 왼쪽 메뉴, 주황 밑줄 탭 (이 블록을 지우면 이전 디자인) ==== */
+body{padding-top:48px;font-size:14px}
+header{position:fixed;top:0;left:0;right:0;height:48px;z-index:7;background:#0e0142;color:#fff;border-bottom:0;padding:0 14px 0 222px}
+.brand{position:fixed;top:0;left:0;height:48px;z-index:8;padding:0 0 0 18px;gap:10px}
+.brand,.brand *{color:#fff!important;font-size:15px!important}
+.brand img{height:15px!important;width:auto!important}
+header .iconbtn{color:#c9c6ea}header .iconbtn:hover{background:#241a63;color:#fff}
+.menu{color:var(--fg)}.dark header{border-bottom:1px solid #2e2b52}
+.model{font-size:14px;color:#dcdaf5}
+.newbtn,.conv,.bottomnav .newbtn{border-radius:7px;font-size:13.5px}
+.conv.active{background:#ededfd;color:#3d3dd1;font-weight:600}.dark .conv.active{background:#2a2766;color:#fff}
+.mgtabs{background:#f6f6fe;gap:4px;padding:8px 8px 0}.dark .mgtabs{background:var(--card)}
+.mgtab{border-radius:7px 7px 0 0;border-bottom:3px solid transparent;font-size:13px;padding:9px 16px 8px}
+.mgtab.on{background:var(--bg);color:#3d3dd1;font-weight:700;box-shadow:none;border-color:#ec622e}.dark .mgtab.on{color:#fff}
+.btn{border-radius:6px;font-size:13px;padding:6px 13px}.btn.primary{background:#5455f0;border-color:#5455f0}.btn.primary:hover{background:#3d3dd1;border-color:#3d3dd1}
+@media(max-width:800px){header{z-index:4}aside{top:48px;height:calc(100% - 48px)}}
+/* 답변 카드·표·글씨: Ontology Manager 와 같은 규칙 (공통 톤 계속) */
+body{font-size:13px;line-height:1.55}
+:root:not(.dark){--fg:#17112f;--muted:#5d5a75;--line:#dedcee}
+.md{line-height:1.65}.md h1{font-size:17px}.md h2{font-size:15px}.md h3{font-size:14px}.md h4{font-size:13px}.md code,.md pre{font-size:12px}
+.newbtn,.conv,.bottomnav .newbtn,.me,.menu label,.menu a,.menu .range{font-size:13px}
+.welcome h1{font-size:24px}.chip{font-size:13px;border-radius:8px}
+.schip{font-size:12px}.adm,.adm button{font-size:12px}.adm{border-top:0;margin-top:0}.inbox textarea{font-size:13px}
+table{font-size:13px}th{background:#ededfb;font-size:12px}.dark th{background:#25224a}
+.result table:has(td.num:nth-child(1)) th:nth-child(1),
+.result table:has(td.num:nth-child(2)) th:nth-child(2),
+.result table:has(td.num:nth-child(3)) th:nth-child(3),
+.result table:has(td.num:nth-child(4)) th:nth-child(4),
+.result table:has(td.num:nth-child(5)) th:nth-child(5),
+.result table:has(td.num:nth-child(6)) th:nth-child(6),
+.result table:has(td.num:nth-child(7)) th:nth-child(7),
+.result table:has(td.num:nth-child(8)) th:nth-child(8),
+.result table:has(td.num:nth-child(9)) th:nth-child(9),
+.result table:has(td.num:nth-child(10)) th:nth-child(10){text-align:right}
+.u div{padding:9px 16px}.chip{border-radius:14px!important}
+.stepper{background:#f1f1fc;border-radius:22px;padding:7px 12px;margin:0 0 12px}.dark .stepper{background:#1f1c40}.stepper .schip{background:var(--bg)}
+.result .rhead h3{font-size:15px}.result .tbl{border-radius:14px}.result .tbl th,.result .tbl td{padding:8px 14px}.result .tbl tbody tr:nth-child(even) td{background:none}
+/* 로고는 과정 줄 안에, 핵심 값은 크게 (공통 톤 계속) */
+.u .utime{max-width:none}
+.a:has(.stepper){position:relative;display:block}.a:has(.stepper)>.logo{position:absolute;left:8px;top:7px;width:24px;height:24px;font-size:14px;z-index:1}.a .stepper{padding:7px 14px 7px 42px;min-height:38px}
+.kpis{display:flex;flex-wrap:wrap;gap:10px;margin:4px 0 14px}
+.kpi{background:#f1f1fc;border-radius:18px;padding:12px 20px 13px;min-width:180px}.dark .kpi{background:#1f1c40}
+.kpi-l{font-size:12px;color:var(--muted);line-height:1.4}.kpi-v{font-size:27px;font-weight:700;line-height:1.3;color:#3d3dd1;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}.dark .kpi-v{color:#b3b4ff}.kpi-s{font-size:12.5px;color:var(--muted)}
+.kpi-warn{background:#fdf1d8;color:#6d4700;border-radius:18px;padding:11px 18px;margin:4px 0 14px;line-height:1.55}.dark .kpi-warn{background:#40310f;color:#ffdc94}.kpi-warn b{font-size:15px}
+.a .adm{border-top:1px dashed #b9b6d9;margin-top:16px;padding-top:9px;font-size:11.5px}.a .adm button,.a .adm .sub{font-size:11.5px}.dark .a .adm{border-top-color:#4b4680}.a{margin-bottom:38px}
+.a .md .hv{font-weight:700;color:#3d3dd1;font-variant-numeric:tabular-nums}.dark .a .md .hv{color:#b3b4ff}
+.rvtable.kpi-hide{display:none!important}.cval{fill:var(--fg);font-weight:600;paint-order:stroke;stroke:var(--bg);stroke-width:3px;stroke-linejoin:round;pointer-events:none;font-variant-numeric:tabular-nums}
 </style></head>
 <body>
 <aside id="side">
@@ -3226,7 +3398,7 @@ const FIELDS={
     ["opensearch_url","OpenSearch (CSS)","https://<knox>:8443/gateway/cdp-proxy-api/opensearch","addr"],["opensearch_model_id","OpenSearch 임베딩 모델 ID (semantic 검색, 선택)"],
     ["impala_host","Impala 호스트 (Knox 경유면 Knox 호스트)","","addr"],["impala_port","Impala 포트","443"],["impala_http_path","Impala HTTP path","gateway/cdp-proxy-api/impala"],
     ["impala_database","Impala 기본 DB","default"],["impala_auth","Impala 인증: jwt | passcode | ldap","jwt"],["knox_auth_mode","REST 인증 우선 방식: bearer | cookie | basic (실패하면 나머지도 시도)","bearer"],
-    ["ca_bundle","CA 인증서 파일 경로","/home/cdsw/src/ares_ca.pem"],["verify_ssl","SSL 인증서 확인","","bool"]],
+    ["ca_bundle","CA 인증서 파일 경로","/home/cdsw/certs/cluster_ca.pem"],["verify_ssl","SSL 인증서 확인","","bool"]],
   knox:[["gateway_url","Knox Gateway 주소","https://<knox-host>:8443/gateway","addr"],["sso_path","KnoxSSO 로그인 경로","knoxsso/api/v1/websso"],["token_path","토큰 발급 경로","homepage/knoxtoken/api/v1/token"],
     ["lifespan","토큰 유효기간 (비우면 Knox 기본, 예: P0DT8H0M)"],["use_browser_cookie","브라우저 KnoxSSO 쿠키(hadoop-jwt)로 자동 발급","","bool"],
     ["service_user","서비스 계정 (doAs 대리 발급, 선택)"],["service_password","서비스 계정 비밀번호","","password"],["verify_ssl","SSL 인증서 확인","","bool"],["ca_bundle","CA 인증서 파일 경로 (선택)"]],
@@ -4049,7 +4221,151 @@ applyW(false);
 renderWelcome();applyPrefs();loadConvs().catch(e=>toast(e.message));
 api("api/knox/auto",{method:"POST",body:"{}"}).then(r=>{loadKnox();if(r.ok&&r.method!=="existing")toast("로그인 계정("+USER+")으로 Knox 토큰을 발급했습니다");
   else if(!r.ok&&r.needs_password&&!(r.items||[]).length)toast("Knox 토큰이 필요합니다. 왼쪽 아래 'Knox 토큰 발급'에서 발급하세요")}).catch(()=>loadKnox());
-</script></body></html>"""
+</script>
+<script>
+(function(){
+  // 핵심 값 강조: 답변이 끝난 뒤 화면에만 덧붙인다 (저장된 답변은 바꾸지 않는다)
+  const UNIT = /^[₩$]?\s*-?\d[\d,]*(\.\d+)?\s*(조|억|만|천)?\s*(원|건|명|개|%|주|회|일|시간|분|달러|USD|KRW|포인트|점)$/;
+  const el = (cls, text) => { const e = document.createElement('div'); e.className = cls; e.textContent = text; return e; };
+  function fromTable(md) {
+    const t = md.querySelector('.rvtable table'), rows = t ? t.querySelectorAll('tbody tr') : [];
+    if (rows.length !== 1) return [];
+    const th = [...t.querySelectorAll('thead th')], note = [];
+    const vals = [...rows[0].children].map((d, i) => ({ n: d.classList.contains('num'), l: th[i] ? th[i].innerText.trim() : '', v: d.innerText.trim() }));
+    if (vals.length > 6 || !vals.some(x => x.n && x.v)) return [];
+    vals.filter(x => !x.n && x.v).forEach(x => note.push(x.l + ' ' + x.v.replace(/ 00:00:00$/, '')));
+    return vals.filter(x => x.n && x.v).slice(0, 3).map(x => ({ l: x.l, v: x.v.replace(/\.0+$/, ''), s: note.join(' · ') }));
+  }
+  function fromText(md) {
+    const out = [];
+    for (const b of md.querySelectorAll('strong')) {
+      const v = b.innerText.trim(), box = b.closest('li,p');
+      if (!box || b.closest('table') || !UNIT.test(v)) continue;
+      const label = [...box.querySelectorAll('strong')].find(x => x !== b && !/\d/.test(x.innerText) && (x.compareDocumentPosition(b) & 4));
+      const rest = (box.innerText.split(v)[1] || '').trim();
+      out.push({ l: label ? label.innerText.replace(/[:：]\s*$/, '').trim() : '', v: v, s: /^\(.*\)$/.test(rest) ? rest.slice(1, -1) : '' });
+    }
+    return out.length <= 3 ? out : [];
+  }
+  // 결과 문장에서 조회된 값(표에 있는 이름, 단위가 붙은 수)을 굵은 색 글자로 보여 준다
+  const NUMS = '(?=[₩$-]?\\d)(?<![\\d.,])[₩$]?-?(?:\\d[\\d,]*(?:\\.\\d+)?\\s?[조억만천]\\s?)*(?:\\d[\\d,]*(?:\\.\\d+)?\\s?)?(?:원|건|명|개(?!월)|%|주(?![간일차])|좌|회|달러|포인트)|(?<![\\d.,])-?\\d{1,3}(?:,\\d{3})+(?:\\.\\d+)?';
+  function hilite(md) {
+    const names = [...new Set([...md.querySelectorAll('.rvtable tbody td:not(.num)')].map(d => d.textContent.trim()))].filter(t => t.length > 1 && t.length < 41 && !/^[\d.,\s%-]+$/.test(t)).sort((a, b) => b.length - a.length).slice(0, 300);
+    const esc = t => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + (/[A-Za-z0-9]$/.test(t) ? '(?![A-Za-z0-9])' : '');
+    const re = new RegExp((names.length ? '(?<![가-힣A-Za-z0-9])(?:' + names.map(esc).join('|') + ')|' : '') + NUMS, 'g');
+    const walk = document.createTreeWalker(md, NodeFilter.SHOW_TEXT), nodes = [];
+    while (walk.nextNode()) { const p = walk.currentNode.parentElement; if (p.closest('p,li') && !p.closest('table,pre,code,a,button,svg,.kpis,.kpi-warn,.rhead,.hv')) nodes.push(walk.currentNode); }
+    for (const n of nodes) {
+      const s = n.data, out = []; let at = 0;
+      for (const m of s.matchAll(re)) {
+        if (/(?:상위|하위|최근|지난|top)\s*$/i.test(s.slice(0, m.index))) continue;      // '상위 5개' 는 조회된 값이 아니라 조건이다
+        const t = m[0].trimEnd(), b = document.createElement('b'); b.className = 'hv'; b.textContent = t;
+        out.push(s.slice(at, m.index), b); at = m.index + t.length;
+      }
+      if (out.length) n.replaceWith(...out, s.slice(at));
+    }
+  }
+  // 결과 표에 합계 줄을 붙인다. 더하면 뜻이 틀어지는 열(평균, 비율, 단가, 순위, 번호, 날짜 등)은 비워 둔다
+  const NO_SUM = /평균|비중|비율|[율률]$|[율률]\s*\(|단가|가격|[시고저종]가$|현재가|기준가|금리|지수|점수|등급|나이|연령|순위|순번|번호|코드|최고|최저|최대|최소|최근|누적|전체|총계|총합|중앙값|편차|%|일자|날짜|일시|시각|시간|연도|년도|분기|(?<!\d)[년월일]$|^(no|id|rn|rank|year|month|day)$|_(no|id|cd|dt|ym|yn)$|avg|rate|ratio|pct|percent|price|min|max/i;
+  function total(md, a) {
+    const t = md.querySelector('.rvtable table'), rows = t ? [...t.querySelectorAll('tbody tr')] : [];
+    if (rows.length < 2 || t.querySelector('tr.sum')) return;
+    const heads = [...t.querySelectorAll('thead th')].map(h => h.textContent.trim()), cell = (r, i) => r.children[i] ? r.children[i].textContent.trim() : '';
+    const id = ((md.querySelector('.rvchart') || {}).id || '').slice(3), res = typeof RES !== 'undefined' ? RES[id] : null;
+    const turn = typeof cur !== 'undefined' && cur ? (cur.turns || []).find(x => String(x.id) === id) : null, sql = turn ? (turn.steps || []).map(s => s.sql || '').join('\n') : '';
+    const dated = heads.some((_, i) => /^(\d{4}([-./]\d{1,2}){1,2}( .*)?|\d{4}년.*|\d{1,2}월|(19|20)\d{4}(\d{2})?)$/.test(cell(rows[0], i)));
+    const sums = heads.map((h, i) => {
+      if (!i || NO_SUM.test(h) || (dated && /잔고|잔액|보유|평가|재고/.test(h)) || (/count\s*\(\s*distinct/i.test(sql) && /수$|수\s*\(/.test(h))) return null;
+      const got = rows.map(r => cell(r, i)).filter(v => v && v !== '-' && !/^(null|none)$/i.test(v)).map(v => v.match(/^(-?[\d,]*\d(?:\.\d+)?)\s*(원|건|명|개|주|좌|회)?$/));
+      if (!got.length || got.some(m => !m) || new Set(got.map(m => m[2] || '')).size > 1) return null;
+      const n = got.map(m => m[1].replace(/,/g, '')), d = Math.max(...n.map(x => (x.split('.')[1] || '').length));
+      if (n.some(x => /^-?0\d/.test(x))) return null;
+      const s = n.reduce((x, y) => x + BigInt(y.replace('.', '') + '0'.repeat(d - (y.split('.')[1] || '').length)), 0n), neg = s < 0n, u = String(neg ? -s : s).padStart(d + 1, '0');
+      return (neg ? '-' : '') + u.slice(0, u.length - d).replace(/\B(?=(\d{3})+$)/g, ',') + (d ? '.' + u.slice(-d) : '') + (got[0][2] || '');
+    });
+    if (!sums.some(Boolean)) return;
+    const q = a.previousElementSibling ? a.previousElementSibling.textContent : '', part = (res && res.rows && res.rows.length > rows.length) || /상위|하위|top\s*\d|\d+\s*(개|명|곳|위|건)/i.test(q);
+    const tr = document.createElement('tr'); tr.className = 'sum';
+    heads.forEach((_, i) => { const td = document.createElement('td'); td.textContent = i ? sums[i] || '' : part ? '위 ' + rows.length + '행 합계' : '전체 합계'; if (i && sums[i]) td.className = rows[0].children[i].className; tr.append(td); });
+    if (part) tr.title = '전체가 아니라 이 표에 보이는 ' + rows.length + '행만 더한 값입니다.';
+    t.querySelector('tbody').append(tr);
+  }
+  function mark(a) {
+    const md = a.querySelector('.body > .md'), st = a.querySelector('.stepper');
+    if (!md || !st || !a.querySelector('.adm .uinfo') || md.dataset.kpi) return;
+    md.dataset.kpi = '1';
+    const looked = [...st.querySelectorAll('.schip')].some(c => !/온톨로지|상세/.test(c.innerText));
+    const list = md.querySelector('.rvtable') ? fromTable(md) : fromText(md);
+    if (looked) hilite(md);
+    total(md, a);
+    if (!list.length) return;
+    if (!looked) {
+      const w = el('kpi-warn', ''), b = document.createElement('b');
+      b.textContent = list[0].v;
+      w.append('⚠ 확인 필요: ', b, ' — 이번 질문에서는 데이터를 조회하지 않았습니다. 앞 대화를 보고 쓴 값이거나 추정일 수 있습니다.');
+      md.prepend(w);
+      return;
+    }
+    const box = el('kpis', '');
+    for (const k of list) { const c = el('kpi', ''); if (k.l) c.append(el('kpi-l', k.l)); c.append(el('kpi-v', k.v)); if (k.s) c.append(el('kpi-s', k.s)); box.append(c); }
+    const head = md.querySelector('.rhead');
+    if (head) head.after(box); else md.prepend(box);
+    const tb = md.querySelector('.rvtable');   // 카드에 다 나온 한 줄짜리 표는 숨긴다 (SQL·내려받기는 그대로)
+    if (tb && tb.querySelectorAll('tbody tr').length === 1 && tb.querySelectorAll('td.num').length <= 3) tb.classList.add('kpi-hide');
+  }
+  const RANK = /^(순위|순번|번호|rank|ranking|no|rn|row_num)$/i;
+  const short = n => { const a = Math.abs(n), f = (v, d) => v.toLocaleString('ko-KR', { maximumFractionDigits: d }); return a >= 1e12 ? f(n / 1e12, 2) + '조' : a >= 1e8 ? f(n / 1e8, 2) + '억' : a >= 1e5 ? f(n / 1e4, 0) + '만' : f(n, 2); };
+  // 차트: 막대·점 위에 값을 작게 쓰고, 긴 축 숫자는 줄이고, 순위 같은 번호 계열은 그리지 않는다
+  function chart(svg) {
+    if (svg.dataset.lab) return;
+    svg.dataset.lab = '1';
+    const num = t => { const m = String(t).replace(/[,\s₩$]/g, '').match(/^([-+]?\d+(?:\.\d+)?)(조|억|만|천)?[^\d]*$/); return m ? Number(m[1]) * ({ 조: 1e12, 억: 1e8, 만: 1e4, 천: 1e3 }[m[2]] || 1) : NaN; };
+    svg.querySelectorAll('text.cax[text-anchor=end]').forEach(t => { const v = num(t.textContent); if (t.textContent.length > 7 && isFinite(v)) t.textContent = short(v); });
+    const table = svg.closest('.md') && svg.closest('.md').querySelector('.rvtable table'), slots = [...svg.querySelectorAll('.chit')];
+    if (!table || !slots.length) return;
+    const heads = [...table.querySelectorAll('thead th')].map(x => x.textContent.trim()), rows = [...table.querySelectorAll('tbody tr:not(.sum)')];
+    const one = [...svg.querySelectorAll('text')].find(t => heads.includes(t.textContent.trim()));
+    const series = [1, 2, 3].map(n => { const box = svg.querySelector('rect.cs' + n); return { n, box, name: box ? box.nextElementSibling : n === 1 ? one : null, marks: [...svg.querySelectorAll('path.cs' + n + ',circle.cs' + n)] }; }).filter(s => s.marks.length && s.name);
+    const drop = series.length > 1 ? series.filter(s => RANK.test(s.name.textContent.trim())) : [];
+    if (drop.length === series.length) drop.pop();
+    drop.forEach(s => { s.marks.forEach(m => m.remove()); svg.querySelectorAll('polyline.cl' + s.n).forEach(m => m.remove()); if (s.box) s.box.remove(); s.name.remove(); });
+    const left = series.filter(s => !drop.includes(s)), mid = i => Number(slots[i].getAttribute('x')) + Number(slots[i].getAttribute('width')) / 2;
+    if (drop.length && left.length === 1) {
+      left[0].marks.forEach((m, i) => { if (m.tagName === 'path' && slots[i]) { const b = m.getBBox(); m.setAttribute('transform', 'translate(' + (mid(i) - b.x - b.width / 2) + ',0)'); } });
+      if (left[0].box) { left[0].box.setAttribute('x', 56); left[0].name.setAttribute('x', 74); }
+    }
+    if (rows.length !== slots.length) return;
+    // 축에 고객번호 같은 번호가 오면 이름으로 바꾸고, 같은 이름이 또 있을 때만 번호를 붙인다
+    const nm = heads.findIndex(x => /(명|이름|_nm|name)$/i.test(x)), axis = [...svg.querySelectorAll('text.cax[text-anchor=middle]')];
+    if (nm > 0 && axis.length === rows.length) {
+      const names = rows.map(r => r.children[nm].textContent.trim());
+      axis.forEach((t, i) => { const code = t.textContent.trim(); if (names[i] && /\d/.test(code) && !/\d/.test(names[i])) t.textContent = names[i].slice(0, 12) + (names.indexOf(names[i]) !== names.lastIndexOf(names[i]) ? ' ' + code : ''); });
+    }
+    left.forEach((s, k) => {
+      const col = heads.indexOf(s.name.textContent.trim());
+      if (col < 0 || s.marks.length !== rows.length) return;
+      const vals = rows.map(r => num(r.children[col].textContent)), room = Number(slots[0].getAttribute('width')) / (s.marks[0].tagName === 'path' ? left.length : 1);
+      const full = vals.map(v => v.toLocaleString('ko-KR', { maximumFractionDigits: 2 })), wide = a => Math.max(...a.map(t => t.length)) * 5.4 + 3;
+      const text = wide(full) <= room ? full : vals.map(short);
+      const size = wide(text) <= room ? 9.5 : Math.max(6.5, 9.5 * room / wide(text));
+      if (size <= 6.5 && slots.length > 40) return;
+      s.marks.forEach((m, i) => {
+        if (!isFinite(vals[i])) return;
+        const b = m.getBBox(), t = document.createElementNS('http://www.w3.org/2000/svg', 'text'), bar = m.tagName === 'path';
+        t.textContent = text[i]; t.setAttribute('class', 'cval'); t.setAttribute('text-anchor', 'middle'); t.setAttribute('font-size', size);
+        t.setAttribute('x', bar && left.length > 1 ? b.x + b.width / 2 : mid(i));
+        t.setAttribute('y', !bar && k % 2 ? b.y + b.height + 10 : (vals[i] < 0 && bar ? b.y + b.height + 10 : b.y - 4));
+        svg.insertBefore(t, slots[0]);
+      });
+    });
+  }
+  let timer;
+  const run = () => { clearTimeout(timer); timer = setTimeout(() => { document.querySelectorAll('.a').forEach(mark); document.querySelectorAll('.cwrap svg').forEach(chart); }, 60); };
+  new MutationObserver(run).observe(document.querySelector('main'), { childList: true, subtree: true });
+  run();
+})();
+</script>
+</body></html>"""
 
 
 if __name__ == "__main__":

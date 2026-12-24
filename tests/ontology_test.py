@@ -29,11 +29,21 @@ def atlas(p):
     if p == "v2/search/basic":
         return jsonify({"entities": [{"guid": "t1", "attributes": {"qualifiedName": "sales.orders@cm", "description": "주문 내역"},
                                       "classifications": [{"typeName": "Finance"}]}]})
+    if p == "v2/entity/bulk":      # 질문과 관련된 테이블 설명 (atlas_table_metadata)
+        return jsonify({"entities": [{"guid": "t1", "typeName": "hive_table", "attributes": {"qualifiedName": "sales.orders@cm", "comment": "주문 내역"},
+                                      "relationshipAttributes": {"columns": [{"guid": "c1"}, {"guid": "c2"}]}}],
+                        "referredEntities": {"c1": {"attributes": {"name": "amount", "type": "decimal(18,2)", "comment": "약정금액", "position": 1}},
+                                             "c2": {"attributes": {"name": "cust_id", "type": "string", "comment": "고객번호", "position": 0}}}})
     if p == "v2/entity/guid/t1":
         return jsonify({"entity": {"relationshipAttributes": {"columns": [{"guid": "c1"}, {"guid": "c2"}]}},
                         "referredEntities": {"c1": {"attributes": {"name": "amount", "type": "decimal(18,2)", "comment": "약정금액", "position": 1}},
                                              "c2": {"attributes": {"name": "cust_id", "type": "string", "position": 0}, "classifications": [{"typeName": "PII"}]}}})
     return jsonify({})
+
+
+def onto_hits():
+    """온톨로지를 새로 읽은 횟수. 질문과 관련된 테이블 설명(entity, search)은 질문마다 읽으므로 세지 않는다."""
+    return sum(h in ("v2/types/typedefs", "v2/glossary") for h in HITS)
 
 
 def jwt(sub):
@@ -62,22 +72,26 @@ try:
     t1 = ask("이번 달 약정금액 알려줘")
     c1 = next(s for s in t1["steps"] if s["kind"] == "ctx")
     print("1st ctx:", "cached" if c1.get("cached") else "loaded", c1.get("stats"))
-    n_hits = len(HITS)
+    n_hits = onto_hits()
     t2 = ask("고객별로 나눠줘")
     c2 = next(s for s in t2["steps"] if s["kind"] == "ctx")
-    print("2nd ctx:", "cached" if c2.get("cached") else "loaded", "| Atlas 추가 호출:", len(HITS) - n_hits)
+    print("2nd ctx:", "cached" if c2.get("cached") else "loaded", "| Atlas 추가 호출:", onto_hits() - n_hits)
     sysmsg, tools = SEEN[-1]["system"], SEEN[-1]["tools"]
     print("tools given to LLM:", [t.split("__")[-1] for t in tools])
-    assert not c1.get("cached") and c2.get("cached") and len(HITS) == n_hits
+    assert not c1.get("cached") and c2.get("cached") and onto_hits() == n_hits
     assert "업무지시_매출" in sysmsg and "약정금액" in sysmsg and "cust_id string[PII]" in sysmsg and "[온톨로지 사용 규칙]" in sysmsg
-    assert not any(t.endswith(("impala_list_databases", "impala_list_tables", "atlas_build_context")) for t in tools)
+    assert not any(t.endswith("atlas_build_context") for t in tools)
+    ask("sales.orders 의 금액 합계")      # DB 이름이 있고 설명을 찾았으면 목록 조회 도구를 숨깁니다
+    named = SEEN[-1]["tools"]
+    assert not any(t.endswith(("impala_list_databases", "impala_list_tables")) for t in named), named
+    assert "cust_id string(고객번호)" in SEEN[-1]["system"], "태그가 없어도 컬럼 설명이 들어가야 합니다"
     assert any(t.endswith("impala_describe_table") for t in tools)
     print("--- system prompt (ontology part) ---\n" + sysmsg[sysmsg.index("[온톨로지 · 업무 지시"):][:600])
     # 새 대화를 열어도 로그인 동안 읽어 둔 온톨로지를 씁니다
     conv = requests.post(B + "api/conversations", headers=H, json={}).json()
-    n_hits = len(HITS)
+    n_hits = onto_hits()
     t3 = ask("새 대화 첫 질문")
-    assert next(s for s in t3["steps"] if s["kind"] == "ctx").get("cached") and len(HITS) == n_hits, "새 대화에서도 캐시를 써야 합니다"
+    assert next(s for s in t3["steps"] if s["kind"] == "ctx").get("cached") and onto_hits() == n_hits, "새 대화에서도 캐시를 써야 합니다"
     print("new conversation: cached ✓ (Atlas 추가 호출 0)")
     # 로그아웃하면 지워지고 다음 질문에서 다시 읽습니다
     requests.get(B + "logout", headers=H).raise_for_status()

@@ -446,7 +446,7 @@ def ranger_create_policy(policy_json: str) -> str:
 def _entity_brief(e: dict) -> dict:
     a = e.get("attributes") or {}
     return {"guid": e.get("guid"), "type": e.get("typeName"), "name": a.get("name") or e.get("displayText"),
-            "qualifiedName": a.get("qualifiedName"), "owner": a.get("owner"), "description": a.get("description"),
+            "qualifiedName": a.get("qualifiedName"), "owner": a.get("owner"), "description": a.get("description") or a.get("comment"),
             "classifications": e.get("classificationNames") or [c.get("typeName") for c in e.get("classifications") or []],
             "labels": e.get("labels"), "status": e.get("status")}
 
@@ -457,12 +457,17 @@ A = bool(URLS["atlas"])
 @tool(A)
 def atlas_search(query: str = "*", type_name: str = "", classification: str = "", limit: int = 25) -> str:
     """Atlas 기본 검색. type_name 예: hive_table, hive_column, hive_db, kafka_topic. classification으로 태그(PII 등) 필터."""
-    body = {"query": query or "*", "limit": max(1, min(limit, 100)), "excludeDeletedEntities": True}
+    body = {"query": query or "*", "limit": max(1, min(limit, 100)), "excludeDeletedEntities": True,
+            "attributes": ["qualifiedName", "name", "owner", "description", "comment"]}
     if type_name:
         body["typeName"] = type_name
+        if type_name in ("hive_table", "hive_column") and _has_iceberg_type():  # Iceberg 테이블·컬럼도 함께 찾습니다
+            body["typeName"] = f"{type_name.replace('hive', 'iceberg')},{type_name}"
     if classification:
         body["classification"] = classification
     d = rest("atlas", "POST", "/v2/search/basic", body=body)
+    if not d.get("entities") and re.search(r"[가-힣]", query or "") and "*" not in query:  # 한글 설명은 앞뒤에 *가 있어야 찾아집니다
+        d = rest("atlas", "POST", "/v2/search/basic", body={**body, "query": " ".join(f"*{w}*" for w in query.split())})
     return {"approximateCount": d.get("approximateCount"), "entities": [_entity_brief(e) for e in d.get("entities") or []]}
 
 
@@ -556,10 +561,13 @@ def atlas_build_context(entity_types: str = "hive_table", classification: str = 
                               for t in terms if isinstance(t, dict)]})
         except ServiceError as e:
             out["errors"].append(f"glossary: {e}")
-    for tn in [x.strip() for x in (entity_types or "hive_table").split(",") if x.strip()]:
-        # CDP Atlas에는 'iceberg_table' 종류가 없고 Iceberg 테이블도 hive_table(parameters.table_type=ICEBERG)입니다
-        iceberg_only = tn.lower() in ("iceberg_table", "iceberg")
-        qtype = "hive_table" if iceberg_only else tn
+    names = [x.strip() for x in (entity_types or "hive_table").split(",") if x.strip()]
+    if "hive_table" in names and "iceberg_table" not in names and _has_iceberg_type():
+        names.insert(0, "iceberg_table")
+    for tn in names:
+        # 예전 CDP Atlas는 Iceberg도 hive_table(parameters.table_type=ICEBERG)이고, 최신 Atlas는 iceberg_table 종류가 따로 있습니다
+        iceberg_only = tn.lower() in ("iceberg_table", "iceberg") and not _has_iceberg_type()
+        qtype = "hive_table" if iceberg_only else "iceberg_table" if tn.lower() == "iceberg" else tn
         body = {"typeName": qtype, "limit": max(1, min(max_tables * (4 if iceberg_only else 1), 500)), "excludeDeletedEntities": True,
                 "attributes": ["qualifiedName", "description", "comment", "owner", "parameters", "tableType"],
                 "includeClassificationAttributes": True}
@@ -616,7 +624,140 @@ def atlas_build_context(entity_types: str = "hive_table", classification: str = 
         t["meanings"] = [m.get("displayText") for m in rel.get("meanings") or []]
         if not t.get("description"):
             t["description"] = (ent.get("attributes") or {}).get("comment")
+    return _fit(out)
+
+
+_ATLAS_ICE: dict = {}
+
+
+def _has_iceberg_type() -> bool:
+    """최신 CDP Atlas는 Iceberg 테이블을 hive_table이 아니라 iceberg_table 종류로 등록합니다. 있는지 한 번만 확인합니다."""
+    if "has" not in _ATLAS_ICE:
+        try:
+            rest("atlas", "GET", "/v2/types/entitydef/name/iceberg_table")
+            _ATLAS_ICE["has"] = True
+        except ServiceError as e:
+            if "HTTP 404" not in str(e):
+                return False  # 인증 오류 등은 기억하지 않고 다음에 다시 확인합니다
+            _ATLAS_ICE["has"] = False
+    return _ATLAS_ICE["has"]
+
+
+_JOSA = re.compile(r"(으로부터|에서는|에서의|에서|으로|에게|까지|부터|보다|마다|별로|이상인|이하인|이상|이하|이랑|은|는|이|가|을|를|의|에|로|과|와|랑|도|만|별)$")
+_NOISE = set("알려 알려줘 보여 보여줘 찾아 찾아줘 찾아줘봐 조회 조회해줘 조회해서 해줘 얼마 얼마야 무엇 언제 어디 누구 전체 전부 모든 합계 총합 총액 금액 정보 건수 개수 평균 최고 최저 "
+             "최신 최근 가장 높은 낮은 많은 적은 순서 순으 상위 하위 기준 이번 지난 오늘 어제 이번달 지난달 올해 작년 테이블 디비 데이터 데이터베이스 컬럼 결과 그리고 있는 없는 대한 대해 관련 요약 목록 비교 분석".split())
+
+
+# 질문과 컬럼 설명에서 서로 다르게 쓰는 말
+_SIMILAR = {"예금": ("예수금",), "잔액": ("잔고",), "약정": ("체결",), "매출": ("판매",), "손님": ("고객",), "사원": ("직원",), "대출": ("융자",), "주식": ("종목",)}
+
+
+def _question_words(text: str) -> list:
+    """질문에서 찾을 낱말. 긴 합성어는 두 글자씩도 찾습니다 (체결금액 → 체결금액, 체결)."""
+    out = []
+    for w in re.findall(r"[가-힣]{2,}", text or ""):
+        w = _JOSA.sub("", w) if len(w) > 2 else w
+        parts = [w] + ([w[:2], w[-2:]] if len(w) >= 4 else [])
+        parts += [x for p in parts for x in _SIMILAR.get(p, ())]
+        out += [p for p in parts if len(p) >= 2 and p not in _NOISE and not re.search(r"(해줘|려줘|여줘|하는|인가|나요|까요)$", p)]
+    return list(dict.fromkeys(out))[:12]
+
+
+def _fit(out: dict) -> dict:
+    """출력 한도(MAX_OUT)를 넘으면 JSON이 잘려 통째로 못 쓰게 되므로, 뒤쪽 테이블의 컬럼부터 덜어 냅니다."""
+    while out["tables"] and len(json.dumps(out, ensure_ascii=False, default=str)) > MAX_OUT - 200:
+        t = next((t for t in reversed(out["tables"]) if t.get("columns")), None)
+        if t:
+            t["columns"] = []
+        else:
+            out["tables"].pop()
     return out
+
+
+def _db_table(qn) -> tuple:
+    p = str(qn or "").split("@")[0].lower().split(".")
+    return (p[0], p[1]) if len(p) >= 2 else ("", "")
+
+
+@tool(A)
+def atlas_table_metadata(database: str = "", table: str = "", question: str = "", max_tables: int = 30) -> str:
+    """SQL을 쓰기 전에 테이블과 컬럼의 설명(description/comment)·타입·태그·업무 용어를 Atlas에서 읽습니다.
+    database(와 table)를 알면 그것으로, 모르면 question에 업무 낱말(예: '체결금액 고객')을 넣어 설명이 맞는 테이블을 찾습니다."""
+    types = (["iceberg_table"] if _has_iceberg_type() else []) + ["hive_table"]
+    allt = ",".join(types + [t.replace("_table", "_column") for t in types])
+    errors, found = [], {}
+
+    def search(body):
+        try:
+            d = rest("atlas", "POST", "/v2/search/basic", body={"excludeDeletedEntities": True, "limit": 100,
+                                                                "attributes": ["qualifiedName", "comment"], **body})
+            return d.get("entities") or []
+        except ServiceError as e:
+            errors.append(str(e)[:200])
+            return []
+
+    def tables_of(db, tb=""):
+        ents = [e for t in types for e in search({"typeName": t, "entityFilters": {"condition": "AND", "criterion": [
+            {"attributeName": "qualifiedName", "operator": "startsWith", "attributeValue": f"{db}.{tb}@" if tb else f"{db}."}]}})]
+        for e in ents:
+            k = _db_table((e.get("attributes") or {}).get("qualifiedName"))
+            if k[0] == db and (not tb or k[1] == tb) and not re.match(r"stg_\d{14}_", k[1]):
+                found.setdefault(k, e["guid"])
+
+    database, table = database.strip().strip("`").lower(), table.strip().strip("`").lower()
+    if "." in table:
+        database, table = table.split(".", 1)
+    named = [(database, table)] if database else []
+    if not named:  # 질문에 적힌 db.table 또는 DB 이름
+        named = [tuple(m.lower().split(".")) for m in re.findall(r"(?<![A-Za-z0-9_.])([A-Za-z][A-Za-z0-9_]+\.[A-Za-z][A-Za-z0-9_]+)", question)]
+        named += [(w.lower(), "") for w in re.findall(r"[A-Za-z][A-Za-z0-9_]{3,}", question) if w.lower() not in {x for n in named for x in n}]
+        named = list(dict.fromkeys(named))[:4]
+    for db, tb in named:
+        tables_of(db)  # 조인에 쓰도록 같은 DB의 테이블을 함께 읽습니다
+    by_name, hits = bool(found), {}
+    if not found:
+        for w in _question_words(question):
+            for e in search({"typeName": allt, "query": f"*{w}*"}):
+                a = e.get("attributes") or {}
+                k = _db_table(a.get("qualifiedName"))
+                if k[0] and w in f"{a.get('comment') or ''}":
+                    hits.setdefault(k[0], {}).setdefault(w, set()).add(k[1])
+        # 여러 낱말이 맞는 DB 하나를 고릅니다. 긴 낱말일수록 더 믿을 만합니다
+        best = sorted(hits, key=lambda d: (-sum(len(w) for w in hits[d]), -len(set().union(*hits[d].values())), d))[:1]
+        for db in best:
+            tables_of(db)
+    wanted = {t for db, t in named if t} | {t for d in hits for s in hits[d].values() for t in s}
+    keys = sorted(found, key=lambda k: (k[1] not in wanted, k))[:max(1, min(max_tables, 60))]
+    out = []
+    for i in range(0, len(keys), 20):
+        try:
+            d = rest("atlas", "GET", "/v2/entity/bulk", params={"guid": [found[k] for k in keys[i:i + 20]]})
+        except ServiceError as e:
+            errors.append(str(e)[:200])
+            continue
+        ref = d.get("referredEntities") or {}
+        for ent in d.get("entities") or []:
+            a, rel = ent.get("attributes") or {}, ent.get("relationshipAttributes") or {}
+            cols = []
+            for c in (rel.get("columns") or a.get("columns") or []) + (rel.get("partitionKeys") or []):
+                ce = ref.get(c.get("guid")) or {}
+                ca = ce.get("attributes") or {}
+                if ce.get("status", "ACTIVE") != "ACTIVE" or c.get("relationshipStatus", "ACTIVE") != "ACTIVE":
+                    continue
+                cols.append({"pos": ca["position"] if isinstance(ca.get("position"), int) else 9999,
+                             "name": ca.get("name") or c.get("displayText"), "type": ca.get("type"),
+                             "comment": ca.get("userDescription") or ca.get("comment") or ca.get("description"),
+                             "tags": [x.get("typeName") for x in ce.get("classifications") or []],
+                             "meanings": [m.get("displayText") for m in (ce.get("relationshipAttributes") or {}).get("meanings") or []]})
+            cols.sort(key=lambda x: (x.pop("pos"), x.get("name") or ""))
+            params = a.get("parameters") if isinstance(a.get("parameters"), dict) else {}
+            out.append({"qualifiedName": a.get("qualifiedName"), "type": ent.get("typeName"),
+                        "description": a.get("userDescription") or a.get("comment") or a.get("description") or params.get("comment"),
+                        "classifications": [{"name": x.get("typeName")} for x in ent.get("classifications") or []],
+                        "meanings": [m.get("displayText") for m in rel.get("meanings") or []], "columns": cols[:200]})
+    order = {k: i for i, k in enumerate(keys)}
+    out.sort(key=lambda t: order.get(_db_table(t["qualifiedName"]), 999))
+    return _fit({"tables": out, "by_name": by_name, "more": max(0, len(found) - len(keys)), "errors": errors[:5]})
 
 
 # ---------------------------------------------------------------------------
