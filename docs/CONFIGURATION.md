@@ -81,7 +81,7 @@ Atlas(31443)나 Ranger(6182) 같은 서비스 직접 주소는 Kerberos(Negotiat
 
 | 탭 | 입력 항목 | 메모 |
 |---|---|---|
-| **⚙ 모델 엔드포인트** | 엔드포인트 주소, 모델 ID, **인증 방식**(`api_key` \| `cdp_access_key`), API 키, CDP 콘솔 주소, CDP Access Key ID / Private Key, Workload 이름(`DE`), temperature, max_tokens, 최대 도구 호출 라운드, 도구 결과 최대 글자, SSL 확인, 시스템 프롬프트 | `cdp_access_key`를 고르면 앱이 1시간짜리 토큰을 만료 5분 전에 자동으로 다시 받습니다. "CDP 토큰 발급 테스트", "모델 목록 불러오기", "연결 테스트" 버튼이 있습니다 |
+| **⚙ 모델 엔드포인트** | 엔드포인트 주소, 모델 ID, **인증 방식**(선택: JWT 토큰(기본) \| CDP Access Key), JWT 토큰(비우면 저장된 CDP Access Key로 자동 발급), CDP 콘솔 주소, CDP Access Key ID / Private Key, Workload 이름(`DE`), temperature, max_tokens, 최대 도구 호출 라운드, 도구 결과 최대 글자, SSL 확인, 시스템 프롬프트 | CDP Access Key를 고르면 앱이 1시간짜리 토큰을 만료 5분 전에 자동으로 다시 받습니다. "CDP 토큰 발급 테스트", "모델 목록 불러오기", "연결 테스트" 버튼이 있습니다 |
 | **🔌 MCP 서버** | 설정 스크립트(`mcpServers` JSON) **전체를 붙여 넣는 칸 하나** | Claude Desktop·Cursor 등에서 쓰는 형식을 그대로 받습니다(주석·끝 쉼표·코드 블록 표시도 읽음). 예시 넣기(Knox · Kerberos · 외부 HTTP), 전체 복사, 연결 테스트, 도구 실행 테스트가 있습니다. 자세한 내용은 아래 2-1 |
 | **🌐 서비스 주소** (Knox용 기본값) | Atlas, Ranger, OpenSearch, OpenSearch 모델 ID, Impala 호스트·포트·HTTP path·DB·인증, REST 인증 방식, CA 파일, SSL 확인 | stdio MCP를 질문마다 새로 띄우면서 이 값을 넘깁니다. **재시작이 필요 없습니다.** "연결 점검", "MCP 도구 확인" |
 | **🧭 온톨로지** | 사용 여부, **보관 범위**(`login`=로그아웃할 때까지 \| `conversation`), 최대 보관 시간, 엔터티 종류(`hive_table`, `iceberg_table`=hive_table 중 Iceberg만), 태그 조건(`_ALL_CLASSIFICATION_TYPES`=태그된 것만), 최대 테이블 수, 컬럼까지 읽을 테이블 수, 용어집 포함, 업무 지시 표지어, 최대 글자 수, 탐색 도구 숨기기 | "내 권한으로 미리 읽어 보기"로 LLM에 들어갈 내용을 확인할 수 있습니다 |
