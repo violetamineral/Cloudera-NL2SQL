@@ -88,7 +88,8 @@ runtimes:
 
 tasks:
   - type: run_session
-    name: 패키지 설치
+    name: Install Dependencies
+    entity_label: install_dependencies
     script: amp/install_dependencies.py
     short_summary: requirements.txt의 Python 패키지를 설치합니다.
     kernel: python3
@@ -96,13 +97,15 @@ tasks:
     memory: 4
 
   - type: start_application
-    name: 자연어 분석 챗봇
+    name: Data Assistant
+    entity_label: data_assistant
     subdomain: data-assistant
     script: launch_app.py
     short_summary: 챗봇 앱을 시작합니다.
     long_summary: >-
       앱을 연 뒤 이름 메뉴 → 관리자 설정에서 모델 엔드포인트·서비스 주소·온톨로지를 확인하고,
       왼쪽 아래 'Knox 토큰 발급'으로 내 Knox 토큰을 받은 뒤 질문하세요.
+    kernel: python3
     cpu: 1
     memory: 4
     environment_variables:
