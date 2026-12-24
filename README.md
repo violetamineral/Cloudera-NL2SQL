@@ -51,7 +51,7 @@ LOCAL_DEV_USER=me ADMIN_USERS=me DATA_DIR=./.mcp_chats uv run python app.py   # 
 ```
 
 ## 알려진 제약
-- AI Inference용 CDP 토큰은 1시간짜리입니다. 관리자 설정에서 인증 방식을 `cdp_access_key`로 두면 자동으로 갱신합니다.
+- AI Inference 인증은 장기 JWT 토큰이 기본입니다. 장기 토큰이 없으면 관리자 설정의 인증 방식에서 **CDP Access Key**를 고르세요. 1시간짜리 토큰을 자동으로 발급·갱신합니다.
 - Knox `cdp-proxy-token`은 사용자가 ACL에 없으면 403입니다. 지금 OpenSearch가 이 상태라 Knox 관리자의 조치가 필요합니다.
 - 온톨로지는 태그가 붙은 테이블만 읽는 것이 기본입니다. 단, 질문과 관련된 테이블의 설명은 태그가 없어도 읽습니다. Iceberg 테이블은 Atlas 버전에 따라 `iceberg_table` 또는 `hive_table`로 등록되며 둘 다 찾습니다.
 - 엑셀·워드·파워포인트로 내려받은 파일에는 합계 줄이 들어가지 않습니다.
