@@ -179,7 +179,7 @@ DEFAULT_SETTINGS = {
     "llm": {"base_url": os.environ.get("LLM_BASE_URL", "").rstrip("/"), "model": os.environ.get("LLM_MODEL", ""),
             "api_key": os.environ.get("LLM_API_KEY", ""), "temperature": 0.1, "max_tokens": 4096,
             "max_tool_rounds": 8, "tool_result_chars": 20000, "verify_ssl": True,
-            # 인증: api_key(직접 입력한 토큰) | cdp_access_key(CDP Access Key로 1시간짜리 토큰을 자동 발급·갱신)
+            # 인증: api_key(장기 JWT 토큰, 기본) | cdp_access_key(CDP Access Key로 1시간짜리 토큰을 자동 발급·갱신)
             "auth_mode": "api_key", "cdp_endpoint_url": os.environ.get("CDP_ENDPOINT_URL", "").rstrip("/"),
             "cdp_access_key_id": "", "cdp_private_key": "", "workload_name": "DE",
             "system_prompt": DEFAULT_SYSTEM_PROMPT},
@@ -1265,8 +1265,17 @@ def cdp_workload_token(cfg: dict, force=False) -> str:
     return tok
 
 
-def llm_key(cfg: dict, force=False) -> str:
+def llm_auth_mode(cfg: dict) -> str:
+    """실제로 쓸 인증 방식. JWT 방식인데 토큰이 비어 있고 CDP Access Key가 있으면 자동 발급으로 넘어갑니다."""
     if cfg.get("auth_mode") == "cdp_access_key":
+        return "cdp_access_key"
+    if not cfg.get("api_key") and all(cfg.get(k) for k in ("cdp_endpoint_url", "cdp_access_key_id", "cdp_private_key")):
+        return "cdp_access_key"
+    return "api_key"
+
+
+def llm_key(cfg: dict, force=False) -> str:
+    if llm_auth_mode(cfg) == "cdp_access_key":
         return cdp_workload_token(cfg, force)
     return cfg.get("api_key") or cdp_jwt()
 
@@ -1284,7 +1293,7 @@ def llm_chat(cfg: dict, messages: list, tools=None) -> dict:
                                       verify=ca_verify(cfg.get("verify_ssl", True)))
     key = llm_key(cfg)
     r = post(base, key)
-    if r.status_code == 401 and cfg.get("auth_mode") == "cdp_access_key":  # 토큰이 막 만료됐으면 새로 받아 한 번 더
+    if r.status_code == 401 and llm_auth_mode(cfg) == "cdp_access_key":  # 토큰이 막 만료됐으면 새로 받아 한 번 더
         key = llm_key(cfg, force=True)
         r = post(base, key)
     if r.status_code == 404 and base.endswith("/v1") and not base.endswith("/openai/v1"):
@@ -2669,7 +2678,7 @@ def llm_models():
     _require_admin()
     body = request.get_json(silent=True) or {}
     cfg = _expand(get_settings()["llm"])
-    for k in ("base_url", "api_key"):
+    for k in ("base_url", "api_key", "auth_mode"):
         if body.get(k) and body[k] != MASK:
             cfg[k] = body[k]
     if not cfg.get("base_url"):
@@ -2686,8 +2695,8 @@ def llm_models():
                 404: " (주소의 서비스 도메인이나 엔드포인트 이름 확인, 이름은 소문자)"}.get(r.status_code, "")
         tok = llm_key(cfg)
         cl = jwt_claims(tok)
-        who = ("CDP Access Key 자동 토큰" if cfg.get("auth_mode") == "cdp_access_key" else
-               "API 키" if cfg.get("api_key") else "CAI 앱 CDP 토큰(/tmp/jwt)") + (
+        who = ("CDP Access Key 자동 토큰" if llm_auth_mode(cfg) == "cdp_access_key" else
+               "JWT 토큰" if cfg.get("api_key") else "CAI 앱 CDP 토큰(/tmp/jwt)") + (
             f", 사용자 {cl.get('sub') or cl.get('username') or cl.get('email') or '?'}, 만료 {time.strftime('%m-%d %H:%M', time.localtime(cl['exp']))}"
             if cl.get("exp") else (" (JWT 아님)" if tok else " 없음"))
         return jsonify(error=f"HTTP {r.status_code}{hint}: {scrub(r.text)[:300]} · 사용한 인증: {who}"), 502
@@ -2699,7 +2708,7 @@ def llm_models():
     ids = [m if isinstance(m, str) else (m.get("id") or m.get("name") or m.get("model")) for m in lst]
     ids = [i for i in ids if i]
     return jsonify(models=ids, raw=None if ids else scrub(r.text)[:800], status=r.status_code,
-                   content_type=r.headers.get("Content-Type"), token="CDP Access Key 자동 토큰" if cfg.get("auth_mode") == "cdp_access_key" else "API 키" if cfg.get("api_key") else ("CAI 앱 CDP 토큰(/tmp/jwt)" if cdp_jwt() else "없음"))
+                   content_type=r.headers.get("Content-Type"), token="CDP Access Key 자동 토큰" if llm_auth_mode(cfg) == "cdp_access_key" else "JWT 토큰" if cfg.get("api_key") else ("CAI 앱 CDP 토큰(/tmp/jwt)" if cdp_jwt() else "없음"))
 
 
 @app.post("/api/admin/llm/probe")
@@ -3360,10 +3369,10 @@ details.instr .ib{padding:0 14px 14px}details.instr textarea{width:100%;min-heig
 .abar{display:flex;align-items:center;gap:8px;margin:6px 0}.btn.danger{color:var(--err)}.btn:disabled{opacity:.4;cursor:default}
 .atable .ck{width:34px;text-align:center}.rowdel{opacity:.35;font-size:14px}.atable tr:hover .rowdel{opacity:.8}.rowdel:hover{opacity:1!important}
 .admin .ahead{display:flex;align-items:center;gap:10px;margin-top:12px}.admin h2{margin:0;font-size:22px}
-.afilter{display:flex;gap:8px;margin:14px 0 6px}.afilter select,.afilter input,.fl input,.fl textarea{border:1px solid var(--line);border-radius:10px;padding:8px 10px;font:inherit;font-size:14px;background:var(--bg);color:var(--fg)}
+.afilter{display:flex;gap:8px;margin:14px 0 6px}.afilter select,.afilter input,.fl input,.fl textarea,.fl select{border:1px solid var(--line);border-radius:10px;padding:8px 10px;font:inherit;font-size:14px;background:var(--bg);color:var(--fg)}
 .afilter input{flex:1}.atable tr[data-id]{cursor:pointer}.atable tr[data-id]:hover td{background:var(--hover)}.atable td{white-space:normal}
 .rbanner{display:flex;align-items:center;gap:12px;background:var(--card);border:1px solid var(--line);border-radius:12px;padding:8px 12px;margin-top:10px;font-size:14px}.rbanner .link{margin:0}
-.dlg{width:min(560px,94vw)}.fl{display:block;font-size:14px;font-weight:500;margin-bottom:14px}.fl input,.fl textarea{display:block;width:100%;margin-top:6px;resize:vertical;font-weight:400}
+.dlg{width:min(560px,94vw)}.fl{display:block;font-size:14px;font-weight:500;margin-bottom:14px}.fl input,.fl textarea,.fl select{display:block;width:100%;margin-top:6px;resize:vertical;font-weight:400}
 .ft{display:flex;justify-content:flex-end;gap:8px;padding:12px 16px;border-top:1px solid var(--line)}
 .btn{border:1px solid var(--line);border-radius:10px;padding:7px 14px;font-size:14px}.btn:hover{background:var(--hover)}.btn.primary{background:var(--accent);color:var(--accentfg);border-color:var(--accent)}
 .menuwrap{position:relative}
@@ -3791,9 +3800,9 @@ $("knoxbtn").onclick=openKnox;$("knoxwho").style.cursor="pointer";$("knoxwho").o
 /* ---------- 관리자 설정: LLM / MCP / Iceberg ---------- */
 const FIELDS={
   llm:[["base_url","엔드포인트 주소 (KServe는 …/openai/v1)","https://<inference-service>.<domain>/namespaces/serving-default/endpoints/<endpoint>/openai/v1","addr"],["model","모델 ID","예: meta/llama-3.1-70b-instruct"],
-    ["auth_mode","인증 방식: api_key(토큰 직접 입력) | cdp_access_key(CDP Access Key로 자동 발급·1시간마다 갱신)","api_key"],
-    ["api_key","API 키 / 토큰 (api_key 방식, 비우면 /tmp/jwt)","","password"],
-    ["cdp_endpoint_url","CDP 콘솔 주소 (cdp_access_key 방식)","https://console-cdp.apps.<domain>","addr"],["cdp_access_key_id","CDP Access Key ID"],
+    ["auth_mode","인증 방식","","select",[["api_key","JWT 토큰 (장기 토큰, 기본)"],["cdp_access_key","CDP Access Key (1시간 토큰 자동 발급·갱신)"]]],
+    ["api_key","JWT 토큰 (비우면 저장된 CDP Access Key로 자동 발급, 그것도 없으면 /tmp/jwt)","","password"],
+    ["cdp_endpoint_url","CDP 콘솔 주소","https://console-cdp.apps.<domain>","addr"],["cdp_access_key_id","CDP Access Key ID"],
     ["cdp_private_key","CDP Private Key (ED25519 한 줄 또는 PEM)","","password"],["workload_name","Workload 이름","DE"],["temperature","temperature","","number"],["max_tokens","max_tokens","","number"],
     ["max_tool_rounds","최대 도구 호출 라운드","","number"],["tool_result_chars","LLM에 넘길 도구 결과 최대 글자","","number"],["verify_ssl","SSL 인증서 확인","","bool"],["system_prompt","시스템 프롬프트","","textarea"]],
   atlas_ctx:[["enabled","온톨로지 읽어 쓰기","","bool"],["cache_scope","보관 범위: login(로그아웃할 때까지) | conversation(대화마다)","login"],
@@ -3813,7 +3822,8 @@ const FIELDS={
   iceberg:[["enabled","Iceberg 이력 저장 사용","","bool"],["host","Impala 호스트","<knox-host>","addr"],["port","포트","","number"],["http_path","HTTP path","cliservice"],
     ["use_ssl","SSL","","bool"],["auth","인증: knox_user(앱 사용자의 Knox 토큰) | ldap | jwt | knox_passcode","knox_user"],["knox_user","Knox 토큰을 쓸 앱 사용자 (knox_user 방식)"],["user","사용자 (ldap)"],["password","비밀번호 (ldap)","","password"],
     ["jwt","JWT 또는 Knox 토큰 (jwt/knox_passcode, 비우면 /tmp/jwt)","","password"],["database","데이터베이스","chatbot"],["table_prefix","테이블 접두어","chat_"],["flush_seconds","저장 주기(초)","","number"]]};
-function formHTML(sec,v){return FIELDS[sec].map(([k,l,ph,t])=>t==="bool"?'<label class="fl" style="display:flex;gap:8px;align-items:center"><input type="checkbox" data-f="'+k+'"'+(v[k]?" checked":"")+' style="width:auto;margin:0;display:inline">'+esc(l)+"</label>"
+function formHTML(sec,v){return FIELDS[sec].map(([k,l,ph,t,opts])=>t==="select"?'<label class="fl">'+esc(l)+'<select data-f="'+k+'">'+opts.map(o=>'<option value="'+esc(o[0])+'"'+(o[0]===v[k]?" selected":"")+">"+esc(o[1])+"</option>").join("")+"</select></label>"
+  :t==="bool"?'<label class="fl" style="display:flex;gap:8px;align-items:center"><input type="checkbox" data-f="'+k+'"'+(v[k]?" checked":"")+' style="width:auto;margin:0;display:inline">'+esc(l)+"</label>"
   :t==="addr"?'<label class="fl">'+esc(l)+'<span class="addrw"><input data-f="'+k+'" type="password" autocomplete="off" value="'+esc(v[k]??"")+'" placeholder="'+esc(ph||"")+'"><button type="button" class="eye" data-eye title="보기">'+EYE+"</button></span></label>"
   :t==="json"?'<label class="fl">'+esc(l)+'<input data-f="'+k+'" type="text" spellcheck="false" autocomplete="off" value="'+esc(v[k]===undefined?"":JSON.stringify(v[k]))+'" placeholder="'+esc(ph||"")+'" style="font-family:ui-monospace,Menlo,monospace;font-size:13px"></label>'
   :t==="textarea"?'<label class="fl">'+esc(l)+'<textarea data-f="'+k+'">'+esc(v[k]??"")+"</textarea></label>"
@@ -3830,10 +3840,16 @@ async function bindManage(){
   let s;try{s=await api("api/admin/settings")}catch(e){resBox("sllm",errHTML(e));return}
   /* LLM */
   $("sllm").innerHTML=formHTML("llm",s.llm)+'<div class="irow"><button class="btn" id="llmdef">기본 프롬프트로</button><span class="sp"></span><button class="btn" id="llmcdp">CDP 토큰 발급 테스트</button><button class="btn" id="llmmodels">모델 목록 불러오기</button><button class="btn" id="llmtest">연결 테스트</button><button class="btn primary" id="llmsave">저장</button></div><div id="llmres" class="small"></div>';
+  const llmF=k=>$("sllm").querySelector('[data-f="'+k+'"]');
+  const llmAuthUI=()=>{const cdp=llmF("auth_mode").value==="cdp_access_key";
+    llmF("api_key").closest("label").style.display=cdp?"none":"";
+    ["cdp_endpoint_url","cdp_access_key_id","cdp_private_key","workload_name"].forEach(k=>{llmF(k).closest("label").style.display=cdp?"":"none"});
+    $("llmcdp").style.display=cdp?"":"none"};
+  llmF("auth_mode").onchange=llmAuthUI;llmAuthUI();
   $("llmcdp").onclick=async()=>{resBox("llmres",'<span class="spin"></span> 저장된 Access Key로 토큰 발급 중…');try{const r=await api("api/admin/llm/cdp-token",{method:"POST",body:"{}"});
     resBox("llmres",'<div class="kv"><span>✓ CDP 토큰 발급</span><b>'+esc(r.sub||"")+" · 만료 "+esc(r.expires||"-")+"</b></div>")}catch(e){resBox("llmres",errHTML(e))}};
   $("llmmodels").onclick=async()=>{const v=formVal($("sllm"),"llm");resBox("llmres",'<span class="spin"></span> /v1/models 조회 중…');
-    try{const r=await api("api/admin/llm/models",{method:"POST",body:JSON.stringify({base_url:v.base_url,api_key:v.api_key})});
+    try{const r=await api("api/admin/llm/models",{method:"POST",body:JSON.stringify({base_url:v.base_url,api_key:v.api_key,auth_mode:v.auth_mode})});
       resBox("llmres",r.models.length?'<div class="sub">인증: '+esc(r.token)+' · 눌러서 모델 ID에 넣기</div>'+r.models.map(m=>'<button class="btn" data-mid="'+esc(m)+'" style="margin:4px 4px 0 0">'+esc(m)+"</button>").join(""):'<div class="sub">모델 목록을 읽지 못했습니다 (HTTP '+esc(r.status)+", "+esc(r.content_type||"")+'). 응답 내용:</div><pre class="raw">'+esc(r.raw||"(빈 응답)")+"</pre>");
       $("llmres").querySelectorAll("[data-mid]").forEach(b=>b.onclick=()=>{$("sllm").querySelector('[data-f="model"]').value=b.dataset.mid;toast("모델 ID를 넣었습니다. 저장을 누르세요")})}
     catch(e){resBox("llmres",errHTML(e))}};
