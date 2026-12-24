@@ -7,7 +7,6 @@ CDP MCP 챗봇 (Cloudera AI Application) — Open WebUI 스타일
 3. 질문하면 앱이 직접 Cloudera AI Inference의 LLM 엔드포인트(OpenAI 호환)를 부르고,
    등록된 MCP 서버의 도구를 LLM에 알려 줍니다. LLM이 도구를 부르면 앱이 MCP 서버에 Knox 토큰을 붙여 실행합니다.
    (HTTP MCP: X-Knox-Token 헤더 / stdio MCP: KNOX_TOKEN 환경변수)
-   사용자가 '내 인증'에서 Kerberos를 고르면 Knox 대신 그 사용자의 티켓으로 실행합니다 (stdio MCP: KRB5CCNAME).
 4. 대화 이력과 업무 지시문은 로컬 JSON에 저장하고, Iceberg 설정이 있으면 Impala로 Iceberg 테이블에도 쌓습니다.
 
 LLM·MCP·Iceberg 설정은 관리자 화면(전체 채팅 기록 → 설정)에서 바꿀 수 있고, 아래 환경변수는 처음 기본값입니다.
@@ -33,13 +32,10 @@ LLM·MCP·Iceberg 설정은 관리자 화면(전체 채팅 기록 → 설정)에
 import asyncio
 import base64
 import copy
-import dataclasses
-import glob
 import html
 import json
 import os
 import re
-import subprocess
 import sys
 import threading
 import time
@@ -155,7 +151,7 @@ def _mcp_errlog():
 
 def _find_mcp_script() -> str:
     for d in (_HERE, os.getcwd(), os.path.join(os.getcwd(), "src"), "/home/cdsw/src",
-              os.path.join(os.getcwd(), "cai_mcp_chatbot"), "/home/cdsw/cai_mcp_chatbot"):
+              os.path.join(os.getcwd(), "cai_mcp_chatbot"), "/home/cdsw/src"):
         p = os.path.join(d, "mcp_server.py")
         if os.path.isfile(p):
             return p
@@ -226,12 +222,6 @@ def get_settings() -> dict:
                     data["mcp_servers"] = saved["mcp_servers"]
             except Exception:
                 pass
-            if isinstance(data["mcp_servers"], dict):  # MCP_SERVERS_JSON에 mcpServers 스크립트를 그대로 넣은 경우
-                try:
-                    data["mcp_servers"] = mcp_parse(data["mcp_servers"])
-                except ValueError as e:
-                    log.error("MCP_SERVERS_JSON: %s", e)
-                    data["mcp_servers"] = []
             _SETTINGS["data"] = data
         return copy.deepcopy(_SETTINGS["data"])
 
@@ -510,307 +500,6 @@ def knox_active(user: str):
     if it.get("exp") and it["exp"] < time.time():
         return "", it.get("sub"), f"Knox 토큰({it['label']})이 만료되었습니다. 새 토큰을 등록하세요."
     return it["token"], it.get("sub") or it["label"], None
-
-
-# ---------------------------------------------------------------------------
-# Kerberos 티켓 (앱 사용자별). Knox를 거치지 않고 서비스에 바로 연결할 때 씁니다.
-# CAI 앱 안의 기본 티켓은 '앱을 띄운 사람'의 것이므로, principal이 로그인 사용자와 같을 때만 씁니다.
-# ---------------------------------------------------------------------------
-
-KRB_DIR = os.environ.get("KRB_CACHE_DIR") or f"/tmp/_chat_krb_{os.getuid()}"  # 파드 안에만 둡니다 (프로젝트 파일에 남기지 않음)
-KRB_REALM = os.environ.get("KRB_REALM", "").strip()                            # 비우면 krb5.conf의 default_realm
-NO_CCACHE = "FILE:/nonexistent/krb5cc_none"
-_KRB_ERR = [("incorrect", "비밀번호가 맞지 않습니다."), ("Preauthentication failed", "비밀번호가 맞지 않습니다."),
-            ("not found in Kerberos database", "Kerberos에 등록되지 않은 사용자입니다."),
-            ("Cannot contact any KDC", "Kerberos 서버(KDC)에 연결할 수 없습니다."), ("Cannot find KDC", "Kerberos 서버(KDC)를 찾을 수 없습니다. krb5.conf를 확인하세요."),
-            ("default realm", "krb5.conf에 기본 realm이 없습니다. 앱 환경변수 KRB_REALM을 넣으세요."),
-            ("expired", "비밀번호가 만료됐습니다. 먼저 비밀번호를 바꾸세요."), ("revoked", "잠긴 계정입니다."), ("Clock skew", "서버 시각이 KDC와 맞지 않습니다.")]
-
-
-def _krb_run(args, ccache="", **kw):
-    env = dict(os.environ, LC_ALL="C")
-    if ccache:
-        env["KRB5CCNAME"] = ccache
-    return subprocess.run(args, capture_output=True, text=True, timeout=30, env=env, **kw)
-
-
-def _krb_path(user: str) -> str:
-    return os.path.join(KRB_DIR, f"{user}.ccache")
-
-
-def krb_read(ccache: str = "") -> dict:
-    """티켓의 principal과 만료 시각. 티켓이 없으면 {}."""
-    try:
-        out = _krb_run(["klist"], ccache).stdout
-    except Exception:  # noqa: BLE001  (klist가 없는 런타임)
-        return {}
-    p = re.search(r"Default principal:\s*(\S+)", out)
-    t = re.search(r"^(\d\S+ \S+)\s+(\d\S+ \S+)\s+krbtgt/\S*(?:\s+renew until (\d\S+ \S+))?", out, re.M)
-    if not p or not t:
-        return {}
-
-    def ts(v):
-        for f in ("%m/%d/%y %H:%M:%S", "%m/%d/%Y %H:%M:%S"):
-            try:
-                return time.mktime(time.strptime(v.rstrip(","), f))
-            except (ValueError, AttributeError):
-                pass
-        return 0
-    return {"principal": p.group(1), "exp": ts(t.group(2)), "renew": ts(t.group(3)) if t.group(3) else 0}
-
-
-def krb_active(user: str):
-    """(ccache, 티켓 정보, 경고) — 로그인 사용자 본인의 유효한 티켓만 돌려줍니다."""
-    if not _VALID_USER.match(user or ""):
-        return "", {}, "사용자 이름이 올바르지 않습니다."
-    own, expired = "FILE:" + _krb_path(user), {}
-    for source, cc in (("login", own), ("cai", "")):
-        if source == "login" and not os.path.isfile(_krb_path(user)):
-            continue
-        t = krb_read(cc)
-        if not t or _base_user(t["principal"]) != _base_user(user) or "/" in t["principal"].split("@")[0]:
-            continue  # 다른 사람(앱을 띄운 사람)의 티켓은 쓰지 않습니다
-        if source == "login" and t["exp"] - time.time() < 1800 and t["renew"] > time.time() and t["exp"] > time.time():
-            _krb_run(["kinit", "-R"], own)
-            t = krb_read(own) or t
-        t["source"] = source
-        if t["exp"] > time.time() + 60:
-            return cc or os.environ.get("KRB5CCNAME") or f"FILE:/tmp/krb5cc_{os.getuid()}", t, None
-        expired = t
-    return "", expired, ("Kerberos 티켓이 만료됐습니다. '내 인증'에서 다시 받으세요." if expired else
-                         "Kerberos 티켓이 없습니다. '내 인증'에서 비밀번호로 한 번 받으세요.")
-
-
-def krb_login(user: str, password: str) -> dict:
-    """로그인 사용자 본인의 principal로 kinit 합니다. 비밀번호는 저장하지 않습니다."""
-    if not _VALID_USER.match(user or ""):
-        raise ValueError("사용자 이름이 올바르지 않습니다.")
-    if not password or "\n" in password or "\r" in password:
-        raise ValueError("비밀번호를 입력하세요.")
-    os.makedirs(KRB_DIR, mode=0o700, exist_ok=True)
-    st = os.lstat(KRB_DIR)
-    if st.st_uid != os.getuid() or not os.path.isdir(KRB_DIR) or os.path.islink(KRB_DIR):
-        raise ValueError(f"티켓 폴더({KRB_DIR})를 안전하게 쓸 수 없습니다.")
-    os.chmod(KRB_DIR, 0o700)
-    principal = user.split("@", 1)[0] + (f"@{KRB_REALM}" if KRB_REALM else "")
-    tmp = os.path.join(KRB_DIR, f"tmp_{uuid.uuid4().hex}")
-    try:
-        try:
-            p = _krb_run(["kinit", "-r", "7d", principal], "FILE:" + tmp, input=password + "\n")
-        except FileNotFoundError:
-            raise ValueError("이 런타임에 kinit이 없습니다.")
-        except subprocess.TimeoutExpired:
-            raise ValueError("Kerberos 서버(KDC)가 응답하지 않습니다.")
-        if p.returncode or not os.path.isfile(tmp):
-            err = (p.stderr or p.stdout).strip()
-            raise ValueError(next((m for k, m in _KRB_ERR if k in err), "Kerberos 로그인 실패: " + err[-200:]))
-        os.replace(tmp, _krb_path(user))
-    finally:
-        if os.path.exists(tmp):
-            os.unlink(tmp)
-    cc, t, warn = krb_active(user)
-    if not cc:
-        raise ValueError(warn)
-    return t
-
-
-def krb_logout(user: str) -> None:
-    if _VALID_USER.match(user or "") and os.path.isfile(_krb_path(user)):
-        os.unlink(_krb_path(user))
-
-
-def krb_renew_all() -> None:
-    """만료가 가까운 티켓을 갱신하고, 만료된 티켓 파일은 지웁니다 (감시 스레드가 10분마다 부름)."""
-    for f in glob.glob(os.path.join(KRB_DIR, "*.ccache")):
-        t = krb_read("FILE:" + f)
-        if not t or t["exp"] <= time.time():
-            os.unlink(f)
-        elif t["exp"] - time.time() < 3600 and t["renew"] > t["exp"]:
-            _krb_run(["kinit", "-R"], "FILE:" + f)
-
-
-@dataclasses.dataclass
-class Cred:
-    """질문 하나를 실행할 때 MCP에 넘기는 사용자 인증."""
-    mode: str = "knox"      # knox | kerberos
-    token: str = ""         # Knox 토큰
-    ccache: str = ""        # Kerberos 티켓 (KRB5CCNAME)
-    user: str = None        # 데이터 조회 사용자
-    warn: str = None
-
-    @property
-    def ok(self):
-        return bool(self.ccache if self.mode == "kerberos" else self.token)
-
-
-def as_cred(c) -> Cred:
-    return c if isinstance(c, Cred) else Cred(token=c or "", user=jwt_claims(c or "").get("sub"))
-
-
-def cred_for(user: str, mode: str) -> Cred:
-    if mode == "kerberos":
-        cc, t, warn = krb_active(user)
-        return Cred("kerberos", ccache=cc, user=(t.get("principal") or "").split("@")[0] or None if cc else None, warn=warn)
-    token, sub, warn = knox_active(user)
-    return Cred("knox", token=token, user=sub, warn=warn)
-
-
-def srv_auth(srv: dict) -> str:
-    """MCP 서버의 인증: knox | kerberos | none | knox_optional(토큰이 있으면 보냄)."""
-    a = str(srv.get("auth") or "").lower()
-    return a if a in AUTHS else "knox" if srv.get("require_knox", True) else "knox_optional"
-
-
-def auth_modes() -> list:
-    """켜져 있는 MCP 서버가 쓰는 인증 방식 (사용자가 고를 수 있는 것)."""
-    used = {srv_auth(s).split("_")[0] for s in get_settings()["mcp_servers"] if s.get("enabled", True)}
-    return [m for m in ("knox", "kerberos") if m in used] or ["knox"]
-
-
-def auth_mode(user: str) -> str:
-    modes = auth_modes()
-    m = _knox(user).get("mode")
-    return m if m in modes else modes[0]
-
-
-def cred_active(user: str) -> Cred:
-    return cred_for(user, auth_mode(user))
-
-
-def auth_public(user: str) -> dict:
-    """화면용: Knox 토큰 목록 + 지금 쓰는 인증 방식 + Kerberos 티켓 상태."""
-    d = dict(knox_public(user), mode=auth_mode(user), modes=auth_modes())
-    if "kerberos" in d["modes"]:
-        cc, t, warn = krb_active(user)
-        d["kerberos"] = {"ok": bool(cc), "principal": t.get("principal"), "exp": t.get("exp"), "renew": t.get("renew"),
-                         "source": t.get("source"), "warn": warn}
-    return d
-
-
-# ---------------------------------------------------------------------------
-# MCP 설정 스크립트 (Claude Desktop·Cursor 등이 쓰는 mcpServers JSON을 그대로 붙여 넣기)
-# ---------------------------------------------------------------------------
-
-AUTHS = ("knox", "kerberos", "none", "knox_optional")
-_HTTP_NAMES = {"http", "streamable-http", "streamable_http", "streamablehttp"}
-
-
-def _loads_lenient(text: str):
-    """코드 블록 표시, 주석, 끝 쉼표가 섞인 JSON도 읽습니다."""
-    text = re.sub(r"^\s*```[a-zA-Z]*\s*\n|\n\s*```\s*$", "", text.lstrip("\ufeff")).strip()
-    if re.match(r'^"[^"]+"\s*:', text):
-        text = "{" + text.rstrip().rstrip(",") + "}"  # 바깥 중괄호 없이 복사한 조각
-    try:
-        return json.loads(text)
-    except ValueError:
-        pass
-    keep = r'("(?:\\.|[^"\\])*")'
-    fixed = re.sub(keep + r"|//[^\n]*|/\*.*?\*/", lambda m: m.group(1) or "", text, flags=re.S)
-    fixed = re.sub(keep + r"|,(?=\s*[}\]])", lambda m: m.group(1) or "", fixed)
-    try:
-        return json.loads(fixed)
-    except json.JSONDecodeError as e:
-        raise ValueError(f"JSON 형식 오류 ({e.lineno}번째 줄, {e.colno}번째 글자): {e.msg}")
-
-
-def mcp_parse(value) -> list:
-    """붙여 넣은 스크립트(글자 또는 객체) → 저장 형식의 서버 목록."""
-    d = _loads_lenient(value) if isinstance(value, str) else value
-    if isinstance(d, dict):
-        inner = next((d[k] for k in ("mcpServers", "mcp_servers", "servers") if isinstance(d.get(k), (dict, list))), None)
-        d = inner if inner is not None else [d] if ("command" in d or "url" in d) else d
-    if isinstance(d, dict):
-        if not all(isinstance(v, dict) for v in d.values()):
-            raise ValueError('형식을 알 수 없습니다. {"mcpServers": {"이름": {...}}} 모양으로 붙여 넣으세요.')
-        d = [dict(v, name=k) for k, v in d.items()]
-    if not isinstance(d, list) or not all(isinstance(x, dict) for x in d):
-        raise ValueError('형식을 알 수 없습니다. {"mcpServers": {"이름": {...}}} 모양으로 붙여 넣으세요.')
-    out, seen = [], set()
-    for x in d:
-        x = dict(x)
-        name = str(x.pop("name", "") or "").strip()
-        if not name:
-            raise ValueError("이름이 없는 MCP 서버가 있습니다.")
-        key = re.sub(r"[^A-Za-z0-9_-]", "_", name)[:20]
-        if key in seen:
-            raise ValueError(f"{name}: 같은 이름의 서버가 있습니다 (영문·숫자 앞 20자로 구분합니다).")
-        seen.add(key)
-        t = str(x.pop("transport", None) or x.get("type") or ("stdio" if x.get("command") else "http")).lower()
-        x.pop("type", None)
-        t = "http" if t in _HTTP_NAMES else t
-        if t not in ("stdio", "http", "sse"):
-            raise ValueError(f"{name}: 모르는 방식입니다 ({t}). stdio, http, sse 중 하나여야 합니다.")
-        s = {"name": name, "transport": t}
-        if t == "stdio":
-            cmd, args = x.pop("command", ""), x.pop("args", None) or []
-            if not isinstance(cmd, str) or not cmd.strip():
-                raise ValueError(f"{name}: command가 필요합니다.")
-            if not isinstance(args, list):
-                raise ValueError(f'{name}: args는 ["…"] 목록이어야 합니다.')
-            s.update(command=cmd.strip(), args=[str(a) for a in args])
-        else:
-            url = str(x.pop("url", "") or "")
-            if not url.startswith(("http://", "https://")):
-                raise ValueError(f"{name}: url이 필요합니다 (https://…/mcp).")
-            s["url"] = url
-        for k in ("env", "headers"):
-            v = x.pop(k, None) or {}
-            if not isinstance(v, dict):
-                raise ValueError(f'{name}: {k}는 {{"이름": "값"}} 모양이어야 합니다.')
-            s[k] = {str(a): ("true" if b is True else "false" if b is False else "" if b is None else str(b)) for a, b in v.items()}
-        off = x.pop("disabled", None)
-        s["enabled"] = bool(x.pop("enabled", True)) and not off
-        auth, req = str(x.pop("auth", "") or "").lower(), x.pop("require_knox", None)
-        if not auth:  # 표시가 없으면: 통합 MCP와 예전 설정은 Knox, 밖에서 가져온 서버에는 내 인증을 보내지 않음
-            ours = any(os.path.basename(a) == "mcp_server.py" for a in s.get("args", [])) or x.get("knox_header")
-            auth = ("knox" if req else "knox_optional") if req is not None else "knox" if ours else "none"
-            if ours and s["env"].get("CDP_AUTH", "").lower() == "kerberos":
-                auth = "kerberos"
-        if auth not in AUTHS:
-            raise ValueError(f"{name}: auth는 knox, kerberos, none 중 하나여야 합니다.")
-        if auth == "kerberos" and t != "stdio":
-            raise ValueError(f"{name}: auth가 kerberos면 stdio(command) 방식만 됩니다. HTTP 서버에는 내 티켓을 넘길 수 없습니다.")
-        s["auth"] = auth
-        s.update(x)  # allowed_tools, timeout, knox_header 등은 그대로 둡니다
-        hole = re.search(r"<[^<>\s]+>", json.dumps([s.get("url"), s.get("args"), s["env"], s["headers"]], ensure_ascii=False))
-        if s["enabled"] and hole:
-            raise ValueError(f"{name}: 아직 바꾸지 않은 자리가 있습니다: {hole.group(0)}")
-        out.append(s)
-    return out
-
-
-def mcp_script(servers: list) -> str:
-    """저장된 서버 목록 → 화면에 보여 줄 mcpServers 스크립트 한 덩어리."""
-    out = {}
-    for x in servers:
-        t = (x.get("transport") or "http").lower()
-        o = {"command": x.get("command") or "python", "args": x.get("args") or []} if t == "stdio" else {"type": t, "url": x.get("url") or ""}
-        for k in ("env", "headers"):
-            if x.get(k):
-                o[k] = x[k]
-        o["auth"] = srv_auth(x)
-        for k, v in x.items():
-            if k not in ("name", "transport", "command", "args", "url", "env", "headers", "auth", "require_knox", "enabled") \
-                    and v not in (None, "", [], {}):
-                o[k] = v
-        if not x.get("enabled", True):
-            o["disabled"] = True
-        out[x.get("name") or "mcp"] = o
-    return json.dumps({"mcpServers": out}, ensure_ascii=False, indent=2)
-
-
-def mcp_templates() -> dict:
-    """바로 복사해 쓰는 예시. Knox 예시는 지금 저장된 서비스 주소로 채웁니다."""
-    env = {k: v for k, v in service_env().items() if v and k not in ("KRB5CCNAME",)}
-    script = _find_mcp_script()
-    ca = {k: env[k] for k in ("CA_BUNDLE", "VERIFY_SSL") if k in env}
-    knox = {"command": "python", "args": [script], "env": env, "auth": "knox"}
-    krb = {"command": "python", "args": [script], "auth": "kerberos",
-           "env": {"IMPALA_HOST": "<impala-coordinator-host>", "IMPALA_PORT": "21050", "IMPALA_DATABASE": env.get("IMPALA_DATABASE", "default"),
-                   "ATLAS_URL": "https://<atlas-host>:31443/api/atlas", "RANGER_URL": "https://<ranger-host>:6182", **ca}}
-    http = {"type": "http", "url": "https://<mcp-server-host>/mcp", "headers": {"Authorization": "Bearer ${MY_API_KEY}"}, "auth": "none"}
-    return {k: json.dumps({"mcpServers": {n: s}}, ensure_ascii=False, indent=2)
-            for k, n, s in (("knox", "cdp", knox), ("kerberos", "cdp_kerberos", krb), ("http", "my_mcp", http))}
 
 
 _TOKEN_TAG = re.compile(r"\[user_token:[^\]]*\]")
@@ -1302,27 +991,16 @@ async def mcp_open(stack: AsyncExitStack, srv: dict, knox_token: str):
     from datetime import timedelta
     from mcp import ClientSession
     srv = _expand(srv)
-    cred, auth = as_cred(knox_token), srv_auth(srv)
-    knox_token = cred.token if auth in ("knox", "knox_optional") else ""
     t = (srv.get("transport") or "http").lower()
     if t == "stdio":
         from mcp import StdioServerParameters
         from mcp.client.stdio import stdio_client
         cmd = srv.get("command") or "python"
         cmd = sys.executable if cmd in ("python", "python3") else cmd
-        env = {k: v for k, v in os.environ.items() if k not in ("KNOX_TOKEN", "CDSW_APP_PORT", "CDP_AUTH", *SERVICE_ENV.values())}
-        common = service_env()  # 관리 화면의 서비스 주소 (재시작 없이 반영)
-        if auth == "kerberos":  # Knox 주소는 Kerberos로 쓸 수 없으므로 인증서 설정만 물려받고, 주소는 스크립트의 env에서 받습니다
-            common = {k: v for k, v in common.items() if k in ("CA_BUNDLE", "VERIFY_SSL", "IMPALA_DATABASE", "OPENSEARCH_MODEL_ID")}
-        env.update(common)
+        env = {k: v for k, v in os.environ.items() if k not in ("KNOX_TOKEN", "CDSW_APP_PORT")}
+        env.update(service_env())  # 관리 화면의 서비스 주소 (재시작 없이 반영)
         env.update({k: str(v) for k, v in (srv.get("env") or {}).items()})
         env["MCP_TRANSPORT"] = "stdio"
-        # 사용자 티켓이 없으면 없는 파일을 가리켜, 앱을 띄운 사람의 기본 티켓으로 넘어가지 않게 합니다
-        env["KRB5CCNAME"] = (cred.ccache if auth == "kerberos" and cred.mode == "kerberos" else "") or NO_CCACHE
-        for k in ("KRB5_KTNAME", "KRB5_CLIENT_KTNAME"):
-            env.pop(k, None)
-        if auth == "kerberos":
-            env["CDP_AUTH"] = "kerberos"
         if knox_token:
             env["KNOX_TOKEN"] = knox_token
             if knox_passcode_for(knox_token):
@@ -1361,19 +1039,17 @@ def _tool_name(server, name):
 async def mcp_connect_all(stack, servers, knox_token, knox_warn, emit):
     """등록된 MCP 서버에 모두 연결하고 LLM에 줄 도구 목록을 만듭니다. 실패한 서버는 건너뜁니다."""
     tools, route = [], {}
-    cred = as_cred(knox_token)
     for srv in servers:
-        auth = srv_auth(srv)
-        if not srv.get("enabled", True) or (auth in ("knox", "kerberos") and auth != cred.mode):
-            continue  # 사용자가 고른 인증 방식의 서버만 연결합니다 (같은 도구가 두 번 보이지 않게)
+        if not srv.get("enabled", True):
+            continue
         name = re.sub(r"[^A-Za-z0-9_-]", "_", srv.get("name") or "mcp")[:20]
-        if auth in ("knox", "kerberos") and not cred.ok:
-            emit({"kind": "mcp", "name": name, "error": knox_warn or cred.warn or "인증이 필요합니다."})
+        if srv.get("require_knox", True) and not knox_token:
+            emit({"kind": "mcp", "name": name, "error": knox_warn or "Knox 토큰이 필요합니다."})
             continue
         t0 = time.time()
         sub = AsyncExitStack()
         try:
-            session = await mcp_open(sub, srv, cred)
+            session = await mcp_open(sub, srv, knox_token)
             listed = (await session.list_tools()).tools
         except BaseException as e:  # noqa: BLE001  (anyio ExceptionGroup 포함)
             try:
@@ -1749,7 +1425,7 @@ def build_messages(user, conv, question, knox_user):
     project = _projects(user).get(conv.get("project_id") or "")
     proj_txt = (project.get("instructions") or "").strip()[:INSTR_MAX] if project else ""
     system = [(s.get("system_prompt") or DEFAULT_SYSTEM_PROMPT).strip(),
-              f"[현재 사용자]\n- 앱 로그인 사용자: {user}\n- 데이터 조회 권한 사용자: {knox_user or '없음'}\n"
+              f"[현재 사용자]\n- 앱 로그인 사용자: {user}\n- 데이터 조회 권한(Knox 사용자): {knox_user or '없음'}\n"
               f"- 오늘 날짜: {time.strftime('%Y-%m-%d (%a)')}"]
     instructions = read_instructions()
     if instructions:
@@ -1765,19 +1441,16 @@ def build_messages(user, conv, question, knox_user):
 
 
 def start_run(user, conv, turn, question) -> str:
-    mode = auth_mode(user)
-    token, knox_user, warn = knox_active(user) if mode == "knox" else ("", None, None)
+    token, knox_user, warn = knox_active(user)
     it = _knox(user)["items"].get(_knox(user)["active"] or "") or {}
     if token and it.get("exp") and it["exp"] - time.time() < 600:
         token = ""  # 10분 안에 만료되면 질문 도중 끊기지 않게 새로 받습니다
-    if mode == "knox" and not token:  # 토큰이 없거나 만료됐으면 로그인 계정으로 자동 발급을 한 번 시도합니다
+    if not token:  # 토큰이 없거나 만료됐으면 로그인 계정으로 자동 발급을 한 번 시도합니다
         try:
             if knox_auto(user, request.cookies.get(_knox_cfg().get("cookie_name") or "hadoop-jwt", "")).get("ok"):
                 token, knox_user, warn = knox_active(user)
         except Exception:
             pass
-    cred = Cred("knox", token=token, user=knox_user, warn=warn) if mode == "knox" else cred_for(user, mode)
-    knox_user, warn = cred.user, cred.warn
     trace_id = uuid.uuid4().hex
     with _LOCK:
         _TRACES[trace_id] = {"user": user, "conv_id": conv["id"], "turn_id": turn["id"], "steps": [], "raw": [],
@@ -1786,9 +1459,9 @@ def start_run(user, conv, turn, question) -> str:
     messages = build_messages(user, conv, question, knox_user)
     servers = get_settings()["mcp_servers"]
     if warn:
-        _emit(trace_id, {"kind": "task", "text": f"⚠ {warn} (인증이 필요한 MCP는 건너뜁니다)"})
-    log.info("run start %s user=%s auth=%s as=%s servers=%d", trace_id[:8], user, mode, knox_user, len(servers))
-    threading.Thread(target=_run_thread, args=(trace_id, messages, servers, cred, warn,
+        _emit(trace_id, {"kind": "task", "text": f"⚠ {warn} (Knox 인증이 필요한 MCP는 건너뜁니다)"})
+    log.info("run start %s user=%s knox=%s servers=%d", trace_id[:8], user, knox_user, len(servers))
+    threading.Thread(target=_run_thread, args=(trace_id, messages, servers, token, warn,
                                                {"user": user, "conv_id": conv["id"], "knox_user": knox_user}), daemon=True,
                      name=f"run-{trace_id[:8]}").start()
     return trace_id
@@ -1801,13 +1474,9 @@ def _timeout(trace_id: str) -> None:
 
 def _watchdog() -> None:
     """화면을 닫아 아무도 결과를 기다리지 않는 실행도 제한 시간이 지나면 중단합니다."""
-    renewed = 0
     while True:
         time.sleep(5)
         try:
-            if time.time() - renewed > 600:
-                renewed = time.time()
-                krb_renew_all()
             with _LOCK:
                 for tid, tr in list(_TRACES.items()):
                     if not tr["done"] and time.time() - tr["started"] > RUN_TIMEOUT_SEC:
@@ -1898,7 +1567,6 @@ def logout():
     """워크벤치 세션과 SSO 세션을 차례로 끝냅니다. 로그인 동안 보관한 온톨로지도 지웁니다."""
     try:
         for u in {real_user(), current_user()}:
-            krb_logout(u)
             with _LOCK:
                 if _doc(u).pop("atlas_ctx", None) is not None:
                     _save(u)
@@ -2006,6 +1674,11 @@ def new_project():
     p = {"id": uuid.uuid4().hex[:12], "name": name, "instructions": (body.get("instructions") or "").strip()[:INSTR_MAX],
          "created": time.time()}
     with _LOCK:
+        # 10초 안에 같은 이름·지침으로 다시 온 요청은 중복 전송으로 보고 기존 프로젝트를 돌려줍니다
+        dup = next((q for q in _projects(user).values() if q.get("name") == p["name"]
+                    and q.get("instructions", "") == p["instructions"] and p["created"] - q.get("created", 0) < 10), None)
+        if dup:
+            return jsonify(dup)
         _projects(user)[p["id"]] = p
         _save(user)
     if p["instructions"]:
@@ -2313,19 +1986,16 @@ def ontology_reset(conv_id):
 
 @app.post("/api/admin/ontology/preview")
 def ontology_preview():
-    """관리자: 저장된 설정과 내 인증으로 온톨로지를 읽어 LLM에 들어갈 내용을 미리 봅니다."""
+    """관리자: 저장된 설정과 내 Knox 토큰으로 온톨로지를 읽어 LLM에 들어갈 내용을 미리 봅니다."""
     user = _require_admin()
-    cred = cred_active(user)
+    token, _sub, _w = knox_active(user)
     c = _expand(get_settings()["atlas_ctx"])
 
     async def _go():
         async with AsyncExitStack() as stack:
             steps = []
-            _tools, route = await mcp_connect_all(stack, get_settings()["mcp_servers"], cred, None, steps.append)
+            _tools, route = await mcp_connect_all(stack, get_settings()["mcp_servers"], token, None, steps.append)
             hit = next((v for v in route.values() if v[1] == "atlas_build_context"), None)
-            err = next((s["error"] for s in steps if s.get("error")), "")
-            if not hit and err:
-                raise RuntimeError(err)
             if not hit:
                 raise RuntimeError("MCP 서버에 atlas_build_context 도구가 없습니다 (Atlas 주소 설정을 확인하세요).")
             args = {k: c[k] for k in ("entity_types", "classification", "max_tables", "detail_tables", "include_glossary", "max_terms") if k in c}
@@ -2403,45 +2073,12 @@ def stop(trace_id):
 
 
 # ---------------------------------------------------------------------------
-# 내 인증: Knox 토큰 / Kerberos 티켓 (사용자별)
+# Knox 토큰 (사용자별)
 # ---------------------------------------------------------------------------
 
 @app.get("/api/knox")
 def knox_list():
-    return jsonify(auth_public(current_user()))
-
-
-@app.post("/api/auth/mode")
-def auth_mode_set():
-    """조회에 쓸 인증 방식을 고릅니다 (knox | kerberos). 관리자가 켜 둔 MCP 서버가 쓰는 방식만 고를 수 있습니다."""
-    user = current_user()
-    mode = (request.get_json(silent=True) or {}).get("mode")
-    if mode not in auth_modes():
-        return jsonify(error="이 방식을 쓰는 MCP 서버가 없습니다. 관리자 설정 → MCP 서버에서 먼저 추가하세요."), 400
-    with _LOCK:
-        _knox(user)["mode"] = mode
-        _knox_save(user)
-    _audit(user, f"auth mode {mode}")
-    return jsonify(auth_public(user))
-
-
-@app.post("/api/kerberos/login")
-def kerberos_login():
-    """로그인 사용자 본인의 Kerberos 티켓을 받습니다 (비밀번호는 저장하지 않음)."""
-    user = current_user()
-    try:
-        t = krb_login(user, (request.get_json(silent=True) or {}).get("password") or "")
-    except ValueError as e:
-        return jsonify(error=str(e)), 400
-    _audit(user, f"kerberos ticket issued principal={t.get('principal')}")
-    return jsonify(auth_public(user))
-
-
-@app.delete("/api/kerberos")
-def kerberos_delete():
-    user = current_user()
-    krb_logout(user)
-    return jsonify(auth_public(user))
+    return jsonify(knox_public(current_user()))
 
 
 @app.post("/api/knox")
@@ -2453,7 +2090,7 @@ def knox_create():
     except ValueError as e:
         return jsonify(error=str(e)), 400
     _audit(user, f"knox token added sub={item.get('sub')}")
-    return jsonify(auth_public(user))
+    return jsonify(knox_public(user))
 
 
 @app.post("/api/knox/<item_id>/activate")
@@ -2465,7 +2102,7 @@ def knox_activate(item_id):
             abort(404)
         d["active"] = item_id
         _knox_save(user)
-    return jsonify(auth_public(user))
+    return jsonify(knox_public(user))
 
 
 @app.delete("/api/knox/<item_id>")
@@ -2477,7 +2114,7 @@ def knox_delete(item_id):
         if d["active"] == item_id:
             d["active"] = next(iter(d["items"]), None)
         _knox_save(user)
-    return jsonify(auth_public(user))
+    return jsonify(knox_public(user))
 
 
 @app.post("/api/test-user/start")
@@ -2525,10 +2162,6 @@ def knox_auto_route():
     user = current_user()
     tok, _sub, _w = knox_active(user)
     force = (request.get_json(silent=True) or {}).get("force")
-    ice = get_settings()["iceberg"]
-    for_ice = ice.get("enabled") and ice.get("auth") == "knox_user" and ice.get("knox_user") == user  # 이력 저장용 토큰은 계속 갱신
-    if auth_mode(user) != "knox" and not force and not for_ice:  # Kerberos를 쓰는 사용자에게는 Knox 토큰을 받지 않습니다
-        return jsonify(dict(auth_public(user), ok=True, method="existing", gateway=bool(_knox_cfg().get("gateway_url"))))
     cur_it = _knox(user)["items"].get(_knox(user)["active"] or "") or {}
     cookie = request.cookies.get(_knox_cfg().get("cookie_name") or "hadoop-jwt", "")
     if tok and cookie and not cur_it.get("passcode") and str(cur_it.get("source", "")).startswith("auto"):
@@ -2540,7 +2173,7 @@ def knox_auto_route():
         knox_auto(user, request.cookies.get(_knox_cfg().get("cookie_name") or "hadoop-jwt", ""))
     if res.get("ok") and res.get("method") != "existing":
         _audit(user, f"knox token auto-issued via {res['method']}")
-    return jsonify(dict(res, **auth_public(user), gateway=bool(_knox_cfg().get("gateway_url"))))
+    return jsonify(dict(res, **knox_public(user), gateway=bool(_knox_cfg().get("gateway_url"))))
 
 
 @app.post("/api/knox/issue")
@@ -2557,7 +2190,7 @@ def knox_issue_route():
     except requests.RequestException as e:
         return jsonify(error=f"Knox 연결 실패: {scrub(str(e))[:300]}"), 502
     _audit(user, f"knox token issued with login sub={item.get('sub')}")
-    return jsonify(auth_public(user))
+    return jsonify(knox_public(user))
 
 
 @app.post("/api/admin/test/endpoints")
@@ -2590,20 +2223,20 @@ def test_endpoints():
 
 @app.post("/api/knox/test")
 def knox_test():
-    """내 인증(Knox 토큰 또는 Kerberos 티켓)으로 MCP 서버의 whoami 도구를 불러 실제 인증 사용자를 확인합니다."""
+    """활성 Knox 토큰으로 MCP 서버의 whoami 도구를 불러 실제 인증 사용자를 확인합니다."""
     user = current_user()
-    cred = cred_active(user)
-    if not cred.ok:
-        return jsonify(error=cred.warn), 400
+    token, sub, warn = knox_active(user)
+    if not token:
+        return jsonify(error=warn), 400
 
     async def _go():
         out = []
         async with AsyncExitStack() as stack:
             for srv in get_settings()["mcp_servers"]:
-                if not srv.get("enabled", True) or (srv_auth(srv) in ("knox", "kerberos") and srv_auth(srv) != cred.mode):
+                if not srv.get("enabled", True):
                     continue
                 try:
-                    s = await mcp_open(stack, srv, cred)
+                    s = await mcp_open(stack, srv, token)
                     names = [t.name for t in (await s.list_tools()).tools]
                     who = None
                     if "whoami" in names:
@@ -2613,7 +2246,7 @@ def knox_test():
                 except BaseException as e:  # noqa: BLE001
                     out.append({"server": srv.get("name"), "ok": False, "error": scrub(str(e))[:300]})
         return out
-    return jsonify(sub=cred.user, mode=cred.mode, servers=asyncio.run(_go()))
+    return jsonify(sub=sub, servers=asyncio.run(_go()))
 
 
 # ---------------------------------------------------------------------------
@@ -2626,9 +2259,6 @@ def settings_get():
     s = public_settings()
     s["iceberg_status"] = ICEBERG.status
     s["defaults"] = {"system_prompt": DEFAULT_SYSTEM_PROMPT}
-    s["mcp_text"], s["mcp_templates"] = mcp_script(s["mcp_servers"]), mcp_templates()
-    for x in s["mcp_servers"]:
-        x["auth"] = srv_auth(x)
     return jsonify(s)
 
 
@@ -2639,10 +2269,14 @@ def settings_put(section):
         abort(404)
     value = request.get_json(silent=True)
     if section == "mcp_servers":
-        try:  # {"text": "붙여 넣은 스크립트"} 또는 예전처럼 서버 목록
-            value = mcp_parse(value["text"] if isinstance(value, dict) and isinstance(value.get("text"), str) else value)
-        except ValueError as e:
-            return jsonify(error=str(e)), 400
+        if not isinstance(value, list) or not all(isinstance(x, dict) and x.get("name") for x in value):
+            return jsonify(error="MCP 서버 목록은 name이 있는 객체의 JSON 배열이어야 합니다."), 400
+        for x in value:
+            t = (x.get("transport") or "http").lower()
+            if t == "stdio" and not x.get("command"):
+                return jsonify(error=f"{x['name']}: stdio에는 command가 필요합니다."), 400
+            if t != "stdio" and not str(x.get("url") or "").startswith(("http://", "https://")):
+                return jsonify(error=f"{x['name']}: url이 필요합니다 (https://…/mcp)."), 400
     elif not isinstance(value, dict):
         return jsonify(error="설정 형식이 올바르지 않습니다."), 400
     if section == "iceberg":
@@ -2653,8 +2287,6 @@ def settings_put(section):
         ICEBERG.ready_key = None
     save_settings(section, value)
     _audit(admin, f"settings {section} updated")
-    if section == "mcp_servers":
-        return jsonify(ok=True, servers=value, text=mcp_script(value))
     return jsonify(ok=True)
 
 
@@ -2743,19 +2375,17 @@ def llm_cdp_token_test():
 
 @app.post("/api/admin/test/tool")
 def test_tool():
-    """내 인증으로 MCP 도구 하나를 실제로 실행해 봅니다 (예: impala_list_databases)."""
+    """내 Knox 토큰으로 MCP 도구 하나를 실제로 실행해 봅니다 (예: impala_list_databases)."""
     user = _require_admin()
     body = request.get_json(silent=True) or {}
     srv = next((s for s in get_settings()["mcp_servers"] if s.get("name") == body.get("server")), None)
     if not srv:
         abort(404)
-    cred = cred_for(user, "kerberos" if srv_auth(srv) == "kerberos" else "knox")
-    if srv_auth(srv) in ("knox", "kerberos") and not cred.ok:
-        return jsonify(error=cred.warn), 400
+    token, _sub, _w = knox_active(user)
 
     async def _go():
         async with AsyncExitStack() as stack:
-            s = await mcp_open(stack, srv, cred)
+            s = await mcp_open(stack, srv, token)
             r = await s.call_tool(body.get("tool") or "whoami", body.get("args") or {})
             return "\n".join(getattr(c, "text", "") for c in r.content), bool(getattr(r, "isError", False))
     try:
@@ -2784,9 +2414,9 @@ def test_mcp():
     srv = next((s for s in get_settings()["mcp_servers"] if s.get("name") == name), None)
     if not srv:
         abort(404)
-    cred = cred_for(user, "kerberos" if srv_auth(srv) == "kerberos" else "knox")
+    token, _sub, _warn = knox_active(user)
     try:
-        return jsonify(ok=True, tools=asyncio.run(mcp_list_tools(srv, cred)), warn=cred.warn if srv_auth(srv) in ("knox", "kerberos") else None)
+        return jsonify(ok=True, tools=asyncio.run(mcp_list_tools(srv, token)))
     except BaseException as e:  # noqa: BLE001
         msg = "; ".join(str(x) for x in getattr(e, "exceptions", [])) or str(e)
         return jsonify(error=f"연결 실패: {scrub(msg)[:800]}"), 502
@@ -3143,9 +2773,6 @@ body.dragging,body.dragging *{user-select:none!important;cursor:col-resize!impor
 .me{display:flex;align-items:center;gap:10px;padding:10px;border-radius:10px;font-size:14px}
 .addrw{position:relative;display:block;margin-top:6px}.addrw input{margin-top:0!important;padding-right:42px!important}
 .eye{position:absolute;right:6px;top:50%;transform:translateY(-50%);width:32px;height:30px;border-radius:8px;display:grid;place-items:center;color:var(--muted)}.eye:hover{background:var(--hover);color:var(--fg)}
-.seg{display:inline-flex;gap:4px;border:1px solid var(--line);border-radius:12px;padding:4px;margin-bottom:12px}
-.segb{border:0;background:none;color:var(--fg);padding:7px 16px;border-radius:9px;cursor:pointer;font:inherit}.segb.on{background:var(--accent);color:var(--accentfg);font-weight:600}
-#mcptext{width:100%;min-height:340px;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:13px;line-height:1.55;white-space:pre;overflow:auto;tab-size:2}
 .mcptbl td{vertical-align:middle}.mcpname{color:var(--link);font-weight:600;padding:0}.mcpname:hover{text-decoration:underline}
 .stepper{display:flex;align-items:center;flex-wrap:wrap;gap:5px 4px;padding:2px 0 8px}
 button.schip{cursor:pointer;font:inherit;font-size:12px}button.schip:hover{border-color:var(--blue)}.schip.sel{border-color:var(--blue);background:var(--bluesoft);color:var(--navy)}.dark .schip.sel{color:#fff}
@@ -3425,10 +3052,10 @@ table{font-size:13px}th{background:#ededfb;font-size:12px}.dark th{background:#2
   <div class="bottomnav">
   <button class="newbtn" id="managebtn" style="display:none"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.2 4.2l2.1 2.1M17.7 17.7l2.1 2.1M2 12h3M19 12h3M4.2 19.8l2.1-2.1M17.7 6.3l2.1-2.1"/></svg>관리</button>
   <button class="newbtn" id="adminbtn"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3 4 6v6c0 5 3.5 8 8 9 4.5-1 8-4 8-9V6Z"/><path d="m9 12 2 2 4-4"/></svg>전체 채팅 기록</button>
-  <button class="newbtn" id="knoxnav"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="7.5" cy="15.5" r="4.5"/><path d="m10.7 12.3 9.8-9.8"/><path d="m16 7 3 3"/><path d="m18.5 4.5 2 2"/></svg>내 인증</button>
+  <button class="newbtn" id="knoxnav"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="7.5" cy="15.5" r="4.5"/><path d="m10.7 12.3 9.8-9.8"/><path d="m16 7 3 3"/><path d="m18.5 4.5 2 2"/></svg>Knox 토큰 발급</button>
   </div>
-  <div class="me" id="me"><div class="avatar" id="av"></div><div style="flex:1;min-width:0"><div class="uname" id="mename" title="메뉴">{{USER}} <span style="color:var(--muted);font-size:11px">▾</span></div><div style="color:var(--muted);font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis" id="knoxwho">인증 확인 중…</div></div>
-    <button class="iconbtn" id="knoxbtn" title="내 인증 · 조회 사용자 바꾸기" style="display:none"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="7.5" cy="15.5" r="4.5"/><path d="m10.7 12.3 9.8-9.8"/><path d="m16 7 3 3"/><path d="m18.5 4.5 2 2"/></svg></button>
+  <div class="me" id="me"><div class="avatar" id="av"></div><div style="flex:1;min-width:0"><div class="uname" id="mename" title="메뉴">{{USER}} <span style="color:var(--muted);font-size:11px">▾</span></div><div style="color:var(--muted);font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis" id="knoxwho">Knox 토큰 확인 중…</div></div>
+    <button class="iconbtn" id="knoxbtn" title="Knox 토큰 · 조회 사용자 바꾸기" style="display:none"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="7.5" cy="15.5" r="4.5"/><path d="m10.7 12.3 9.8-9.8"/><path d="m16 7 3 3"/><path d="m18.5 4.5 2 2"/></svg></button>
     <a class="iconbtn logout" title="로그아웃" data-logout><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><path d="m16 17 5-5-5-5"/><path d="M21 12H9"/></svg></a></div>
 </aside>
 <main>
@@ -3456,7 +3083,7 @@ table{font-size:13px}th{background:#ededfb;font-size:12px}.dark th{background:#2
       <textarea id="q" rows="1" placeholder="메시지를 입력하세요"></textarea>
       <button class="send" id="send" disabled title="보내기"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M21.5 2.5 10.6 13.4"/><path d="M21.5 2.5 14.6 21.5l-4-8.1-8.1-4Z"/></svg></button>
     </div>
-    <div class="hint">조회 사용자(<b id="knoxhint">-</b>)의 데이터 권한 안에서 조회합니다. 결과는 확인 후 사용하세요.</div>
+    <div class="hint">Knox 사용자(<b id="knoxhint">-</b>)의 데이터 권한 안에서 조회합니다. 결과는 확인 후 사용하세요.</div>
   </div>
 </main>
 <div class="modal" id="modal"><div class="in"><div class="hd"><span id="mtitle"></span><div style="flex:1"></div><a id="mdl" class="iconbtn" title="다운로드">⤓</a><button class="iconbtn" id="mclose">✕</button></div><div class="bd" id="mbody"></div></div></div>
@@ -3650,6 +3277,8 @@ function editProject(id,moveConvId){
   $("pfile").onclick=async()=>{try{$("pinst").value=await pickTextFile();toast("파일 내용을 불러왔습니다")}catch(e){toast(e.message)}};
   $("dok").textContent=id?"저장":"만들기";$("dlg").classList.add("show");setTimeout(()=>$("pname").focus(),50);
   $("dok").onclick=async()=>{
+    if($("dok").disabled)return;
+    $("dok").disabled=true;  // 응답 전 중복 전송 방지
     const body=JSON.stringify({name:$("pname").value,instructions:$("pinst").value});
     try{
       const r=id?await api("api/projects/"+id,{method:"PATCH",body}):await api("api/projects",{method:"POST",body});
@@ -3657,6 +3286,7 @@ function editProject(id,moveConvId){
       if(moveConvId)await moveConv(moveConvId,r.id);
       await loadConvs();if(!id&&!moveConvId)openProject(r.id);else if(curProject===r.id&&!cur)renderWelcome();
     }catch(e){toast(e.message)}
+    finally{$("dok").disabled=false}
   };
 }
 $("dcancel").onclick=()=>$("dlg").classList.remove("show");
@@ -3712,46 +3342,18 @@ function bindInstr(){
   loadInstr();
 }
 
-/* ---------- 내 인증: Knox 토큰(조회 사용자 바꾸기) / Kerberos 티켓 ---------- */
+/* ---------- Knox 토큰: 조회 사용자 바꾸기 ---------- */
 let KNOX=null;
 async function loadKnox(){
   try{KNOX=await api("api/knox")}catch(e){return}
-  if(KNOX.mode==="kerberos"){const t=KNOX.kerberos||{};
-    $("knoxwho").textContent=t.ok?"🎫 "+t.principal:"Kerberos 티켓 없음 · 눌러서 받기";$("knoxwho").style.color=t.ok?"":"var(--err)";
-    $("knoxhint").textContent=t.ok?t.principal+", Kerberos":"티켓 없음";return}
   const a=KNOX.active,ok=a&&!a.expired,who=a?(a.sub||a.label):"";
   $("knoxwho").textContent=a?"🔑 "+who+(a.expired?" (만료)":""):"Knox 토큰 없음 · 🔑 눌러 등록";
   $("knoxwho").style.color=ok?"":"var(--err)";$("knoxhint").textContent=a?who:"토큰 없음";
 }
-const authTabs=k=>(k.modes||[]).length<2?"":'<div class="seg" role="group" aria-label="연결 방식">'+[["knox","🔑 Knox 토큰"],["kerberos","🎫 Kerberos"]].map(([m,l])=>
-  '<button class="segb'+(k.mode===m?" on":"")+'" data-amode="'+m+'" aria-pressed="'+(k.mode===m)+'">'+l+"</button>").join("")+"</div>";
-function bindAuthTabs(){
-  $("mbody").querySelectorAll("[data-amode]").forEach(b=>b.onclick=async()=>{if(KNOX&&KNOX.mode===b.dataset.amode)return;
-    try{KNOX=await api("api/auth/mode",{method:"POST",body:JSON.stringify({mode:b.dataset.amode})});await loadKnox();openKnox();toast("연결 방식을 바꿨습니다. 다음 질문부터 적용됩니다")}catch(e){toast(e.message)}});
-  $("ktest").onclick=async()=>{$("kres").innerHTML='<span class="spin"></span>';try{const r=await api("api/knox/test",{method:"POST",body:"{}"});
-    $("kres").innerHTML=r.servers.map(s=>s.ok?'<div class="kv"><span>'+esc(s.server)+"</span><b>✓ 도구 "+s.tools+"개"+(s.whoami?" · 조회 사용자 "+esc(s.whoami.principal||s.whoami.knox_user||"-")+(s.whoami.expires_at?" · 만료 "+esc(s.whoami.expires_at):""):"")+"</b></div>":'<div class="err small">'+esc(s.server)+": "+esc(s.error)+"</div>").join("")||'<div class="sub">사용 중인 MCP 서버가 없습니다.</div>'}
-    catch(e){$("kres").innerHTML='<div class="err small">'+esc(e.message)+"</div>"}};
-}
-function openKerberos(k){
-  const t=k.kerberos||{},d=x=>x?new Date(x*1000).toLocaleString("ko-KR"):"-";
-  $("mbody").innerHTML=authTabs(k)+'<div class="sub" style="margin-bottom:8px">Knox를 거치지 않고 Impala·Atlas·Ranger에 <b>내 Kerberos 티켓</b>으로 바로 연결합니다. 조회 결과는 내 Ranger 권한 안에서만 나옵니다.</div>'+
-    (t.ok?'<div class="kv"><span>사용자</span><b>'+esc(t.principal)+'</b></div><div class="kv"><span>만료</span><b>'+d(t.exp)+(t.renew>t.exp?" (자동 연장 "+d(t.renew)+"까지)":"")+'</b></div><div class="kv"><span>티켓</span><b>'+(t.source==="cai"?"Cloudera AI의 내 Hadoop Authentication 티켓":"비밀번호로 받은 티켓")+"</b></div>"
-      :'<div class="err small">'+esc(t.warn||"Kerberos 티켓이 없습니다.")+"</div>")+
-    '<div class="pinst" style="margin:12px 0"><b>'+(t.ok?"티켓 다시 받기":"비밀번호로 티켓 받기")+'</b><div style="display:flex;gap:8px;align-items:center;margin-top:6px;flex-wrap:wrap"><span style="font-weight:600">'+esc(USER)+'</span>'+
-    '<input id="krbpw" type="password" autocomplete="current-password" aria-label="Kerberos 비밀번호" placeholder="Kerberos(회사 계정) 비밀번호" style="flex:1;min-width:180px;border:1px solid var(--line);border-radius:10px;padding:7px 10px;background:var(--bg);color:var(--fg)">'+
-    '<button class="btn primary" id="krbgo">티켓 받기</button></div><div class="sub" style="margin-top:6px">비밀번호는 저장하지 않습니다. 티켓은 앱을 다시 시작하거나 로그아웃하면 지워집니다.</div><div id="krbres" class="small"></div></div>'+
-    '<div class="irow">'+(t.source==="login"?'<button class="btn danger" id="krbdel">티켓 지우기</button>':"")+'<span class="sp"></span><button class="btn" id="ktest">내 티켓으로 MCP 확인 (whoami)</button></div><div id="kres" style="margin-top:8px"></div>';
-  $("modal").classList.add("show");bindAuthTabs();
-  $("krbgo").onclick=async()=>{const pw=$("krbpw").value;if(!pw)return toast("비밀번호를 입력하세요");resBox("krbres",'<span class="spin"></span>');
-    try{KNOX=await api("api/kerberos/login",{method:"POST",body:JSON.stringify({password:pw})});await loadKnox();openKnox();toast("Kerberos 티켓을 받았습니다")}catch(e){$("krbpw").value="";resBox("krbres",errHTML(e))}};
-  $("krbpw").onkeydown=e=>{if(e.key==="Enter")$("krbgo").click()};
-  if($("krbdel"))$("krbdel").onclick=async()=>{try{KNOX=await api("api/kerberos",{method:"DELETE"});await loadKnox();openKnox()}catch(e){toast(e.message)}};
-}
 function openKnox(){
   const k=KNOX||{items:[]};
-  $("mtitle").textContent="내 인증 · 조회 사용자";$("mdl").style.display="none";
-  if(k.mode==="kerberos")return openKerberos(k);
-  $("mbody").innerHTML=authTabs(k)+'<div class="sub" style="margin-bottom:8px">MCP 도구(Impala·Ranger·Atlas·OpenSearch)는 선택한 Knox 토큰 사용자의 권한으로 실행됩니다. 토큰은 '+
+  $("mtitle").textContent="Knox 토큰 · 조회 사용자 바꾸기";$("mdl").style.display="none";
+  $("mbody").innerHTML='<div class="sub" style="margin-bottom:8px">MCP 도구(Impala·Ranger·Atlas·OpenSearch)는 선택한 Knox 토큰 사용자의 권한으로 실행됩니다. 토큰은 '+
     (k.persist?"서버 파일(권한 600)":"앱 메모리(앱을 다시 시작하면 지워짐)")+"에만 보관되고 LLM에는 보내지 않습니다.</div>"+
     '<div class="tbl"><table><thead><tr><th>사용</th><th>이름</th><th>Knox 사용자</th><th>만료</th><th>토큰</th><th></th></tr></thead><tbody>'+
     (k.items.length?k.items.map(i=>'<tr><td><input type="radio" name="kact" data-kact="'+i.id+'"'+(i.active?" checked":"")+"></td><td>"+esc(i.label)+({auto_sso:" <span class='badge'>SSO</span>",auto_doas:" <span class='badge'>자동</span>",auto_login:" <span class='badge'>로그인</span>"}[i.source]||"")+"</td><td><b>"+esc(i.sub||"-")+'</b></td><td class="'+(i.expired?"err":"")+'">'+(i.exp?new Date(i.exp*1000).toLocaleString("ko-KR"):"-")+(i.expired?" (만료)":"")+"</td><td><code>"+esc(i.hint)+'</code></td><td><button class="rowdel" data-kdel="'+i.id+'" title="삭제">🗑</button></td></tr>').join("")
@@ -3765,7 +3367,7 @@ function openKnox(){
     '<label class="fl">Knox 토큰<textarea id="ktoken" rows="4" placeholder="Knox Token Management에서 발급한 토큰(JWT)을 붙여 넣으세요"></textarea></label>'+
     '<div class="irow"><button class="btn" id="kadd">등록하고 이 사용자로 조회</button></div></details>'+
     '<div class="irow"><span class="sp"></span><button class="btn" id="ktest">선택한 토큰으로 MCP 확인 (whoami)</button></div><div id="kres" style="margin-top:8px"></div>';
-  $("modal").classList.add("show");bindAuthTabs();
+  $("modal").classList.add("show");
   const after=async r=>{KNOX=r;await loadKnox();openKnox()};
   $("mbody").querySelectorAll("[data-kact]").forEach(x=>x.onchange=async()=>{try{await after(await api("api/knox/"+x.dataset.kact+"/activate",{method:"POST",body:"{}"}));toast("조회 사용자를 바꿨습니다. 다음 질문부터 적용됩니다")}catch(e){toast(e.message)}});
   $("mbody").querySelectorAll("[data-kdel]").forEach(x=>x.onclick=async()=>{if(!confirm("이 토큰을 삭제할까요?"))return;try{await after(await api("api/knox/"+x.dataset.kdel,{method:"DELETE"}))}catch(e){toast(e.message)}});
@@ -3775,6 +3377,9 @@ function openKnox(){
     try{const r=await api("api/knox/issue",{method:"POST",body:JSON.stringify({password:pw})});$("kpw").value="";await after(r);toast("로그인 계정으로 Knox 토큰을 발급했습니다")}catch(e){$("kpw").value="";resBox("kautores",errHTML(e))}};
   $("kpw").onkeydown=e=>{if(e.key==="Enter")$("kissue").click()};
   $("kadd").onclick=async()=>{try{await after(await api("api/knox",{method:"POST",body:JSON.stringify({label:$("klabel").value,token:$("ktoken").value})}));toast("Knox 토큰을 등록했습니다")}catch(e){toast(e.message)}};
+  $("ktest").onclick=async()=>{$("kres").innerHTML='<span class="spin"></span>';try{const r=await api("api/knox/test",{method:"POST",body:"{}"});
+    $("kres").innerHTML=r.servers.map(s=>s.ok?'<div class="kv"><span>'+esc(s.server)+"</span><b>✓ 도구 "+s.tools+"개"+(s.whoami?" · Knox 사용자 "+esc(s.whoami.knox_user||"-")+" · 만료 "+esc(s.whoami.expires_at||"-"):"")+"</b></div>":'<div class="err small">'+esc(s.server)+": "+esc(s.error)+"</div>").join("")||'<div class="sub">사용 중인 MCP 서버가 없습니다.</div>'}
+    catch(e){$("kres").innerHTML='<div class="err small">'+esc(e.message)+"</div>"}};
 }
 $("knoxbtn").onclick=openKnox;$("knoxwho").style.cursor="pointer";$("knoxwho").onclick=openKnox;
 
@@ -3786,6 +3391,11 @@ const FIELDS={
     ["cdp_endpoint_url","CDP 콘솔 주소 (cdp_access_key 방식)","https://console-cdp.apps.<domain>","addr"],["cdp_access_key_id","CDP Access Key ID"],
     ["cdp_private_key","CDP Private Key (ED25519 한 줄 또는 PEM)","","password"],["workload_name","Workload 이름","DE"],["temperature","temperature","","number"],["max_tokens","max_tokens","","number"],
     ["max_tool_rounds","최대 도구 호출 라운드","","number"],["tool_result_chars","LLM에 넘길 도구 결과 최대 글자","","number"],["verify_ssl","SSL 인증서 확인","","bool"],["system_prompt","시스템 프롬프트","","textarea"]],
+  mcp:[["name","이름 (도구 이름 앞에 붙음, 영문·숫자·_)"],["transport","방식: stdio | http | sse","stdio"],["command","command (stdio)","python"],
+    ["args","args (stdio, JSON 배열)",'["/home/cdsw/src/mcp_server.py"]',"json"],["url","URL (http/sse)","https://<mcp-app>.<domain>/mcp","addr"],
+    ["headers","headers (http/sse, JSON)",'{"Authorization":"Bearer ${CAI_APP_API_KEY}"}',"json"],["knox_header","Knox 토큰 헤더 이름 (http)","X-Knox-Token"],
+    ["env","env (stdio, JSON)","{}","json"],["allowed_tools","허용 도구 (JSON 배열, 비우면 전체)","[]","json"],["timeout","응답 대기(초)","180","number"],
+    ["enabled","사용","","bool"],["require_knox","Knox 토큰이 있어야 사용","","bool"]],
   atlas_ctx:[["enabled","온톨로지 읽어 쓰기","","bool"],["cache_scope","보관 범위: login(로그아웃할 때까지) | conversation(대화마다)","login"],
     ["max_age_hours","최대 보관 시간 (로그아웃하지 않을 때, 시간)","12","number"],["entity_types","읽을 엔터티 종류 (쉼표)","hive_table"],
     ["classification","태그 조건 (_ALL_CLASSIFICATION_TYPES = 태그가 붙은 것만, 비우면 전체)","_ALL_CLASSIFICATION_TYPES"],
@@ -3796,11 +3406,11 @@ const FIELDS={
     ["opensearch_url","OpenSearch (CSS)","https://<knox>:8443/gateway/cdp-proxy-api/opensearch","addr"],["opensearch_model_id","OpenSearch 임베딩 모델 ID (semantic 검색, 선택)"],
     ["impala_host","Impala 호스트 (Knox 경유면 Knox 호스트)","","addr"],["impala_port","Impala 포트","443"],["impala_http_path","Impala HTTP path","gateway/cdp-proxy-api/impala"],
     ["impala_database","Impala 기본 DB","default"],["impala_auth","Impala 인증: jwt | passcode | ldap","jwt"],["knox_auth_mode","REST 인증 우선 방식: bearer | cookie | basic (실패하면 나머지도 시도)","bearer"],
-    ["ca_bundle","CA 인증서 파일 경로","/home/cdsw/certs/cluster_ca.pem"],["verify_ssl","SSL 인증서 확인","","bool"]],
+    ["ca_bundle","CA 인증서 파일 경로","/home/cdsw/src/ca.pem"],["verify_ssl","SSL 인증서 확인","","bool"]],
   knox:[["gateway_url","Knox Gateway 주소","https://<knox-host>:8443/gateway","addr"],["sso_path","KnoxSSO 로그인 경로","knoxsso/api/v1/websso"],["token_path","토큰 발급 경로","homepage/knoxtoken/api/v1/token"],
     ["lifespan","토큰 유효기간 (비우면 Knox 기본, 예: P0DT8H0M)"],["use_browser_cookie","브라우저 KnoxSSO 쿠키(hadoop-jwt)로 자동 발급","","bool"],
     ["service_user","서비스 계정 (doAs 대리 발급, 선택)"],["service_password","서비스 계정 비밀번호","","password"],["verify_ssl","SSL 인증서 확인","","bool"],["ca_bundle","CA 인증서 파일 경로 (선택)"]],
-  iceberg:[["enabled","Iceberg 이력 저장 사용","","bool"],["host","Impala 호스트","<knox-host>","addr"],["port","포트","","number"],["http_path","HTTP path","cliservice"],
+  iceberg:[["enabled","Iceberg 이력 저장 사용","","bool"],["host","Impala 호스트","impala-host.<domain>","addr"],["port","포트","","number"],["http_path","HTTP path","cliservice"],
     ["use_ssl","SSL","","bool"],["auth","인증: knox_user(앱 사용자의 Knox 토큰) | ldap | jwt | knox_passcode","knox_user"],["knox_user","Knox 토큰을 쓸 앱 사용자 (knox_user 방식)"],["user","사용자 (ldap)"],["password","비밀번호 (ldap)","","password"],
     ["jwt","JWT 또는 Knox 토큰 (jwt/knox_passcode, 비우면 /tmp/jwt)","","password"],["database","데이터베이스","chatbot"],["table_prefix","테이블 접두어","chat_"],["flush_seconds","저장 주기(초)","","number"]]};
 function formHTML(sec,v){return FIELDS[sec].map(([k,l,ph,t])=>t==="bool"?'<label class="fl" style="display:flex;gap:8px;align-items:center"><input type="checkbox" data-f="'+k+'"'+(v[k]?" checked":"")+' style="width:auto;margin:0;display:inline">'+esc(l)+"</label>"
@@ -3816,6 +3426,7 @@ const EYE_OFF='<svg width="18" height="18" viewBox="0 0 24 24" fill="none" strok
 document.addEventListener("click",e=>{const b=e.target.closest("[data-eye]");if(!b)return;e.preventDefault();const i=b.previousElementSibling;const show=i.type==="password";i.type=show?"text":"password";b.innerHTML=show?EYE_OFF:EYE;b.title=show?"가리기":"보기"});
 const resBox=(id,html)=>{$(id).innerHTML=html};
 const errHTML=e=>'<div class="err small">'+esc(e.message||e)+"</div>";
+const MCP_EXAMPLE={name:"cdp_app",transport:"http",url:"https://<mcp-app-subdomain>.<cai-domain>/mcp",headers:{Authorization:"Bearer ${CAI_APP_API_KEY}"},knox_header:"X-Knox-Token",enabled:true,require_knox:true,allowed_tools:[]};
 async function bindManage(){
   let s;try{s=await api("api/admin/settings")}catch(e){resBox("sllm",errHTML(e));return}
   /* LLM */
@@ -3830,40 +3441,42 @@ async function bindManage(){
   $("llmdef").onclick=()=>{$("sllm").querySelector('[data-f="system_prompt"]').value=s.defaults.system_prompt};
   $("llmsave").onclick=async()=>{try{await api("api/admin/settings/llm",{method:"PUT",body:JSON.stringify(formVal($("sllm"),"llm"))});toast("LLM 설정을 저장했습니다")}catch(e){toast(e.message)}};
   $("llmtest").onclick=async()=>{resBox("llmres",'<span class="spin"></span> 저장된 설정으로 호출 중…');try{const r=await api("api/admin/test/llm",{method:"POST",body:"{}"});resBox("llmres",'<div class="kv"><span>✓ '+esc(r.model||"")+"</span><b>"+esc(r.answer)+"</b></div>")}catch(e){resBox("llmres",errHTML(e))}};
-  /* MCP: 설정 스크립트 전체를 붙여 넣고 저장. 아래 목록은 저장된 내용을 보여 주고 연결을 시험합니다 */
-  let MCPS=s.mcp_servers||[];const TPL=s.mcp_templates||{};
-  $("smcp").innerHTML='<div class="sub">다른 곳에서 복사한 MCP 설정(<code>mcpServers</code> JSON)을 <b>통째로 붙여 넣고 저장</b>하면 됩니다. 아래 칸이 지금 적용된 전체 설정입니다.</div>'+
-    '<div class="irow" style="margin:10px 0 6px"><span class="sub">예시 넣기</span><button class="btn" data-tpl="knox">Knox 토큰</button><button class="btn" data-tpl="kerberos">Kerberos</button><button class="btn" data-tpl="http">외부 HTTP 서버</button><span class="sp"></span><button class="btn" id="mcpcopy">전체 복사</button></div>'+
-    '<textarea id="mcptext" spellcheck="false" aria-label="MCP 설정 스크립트"></textarea>'+
-    '<div class="irow"><button class="btn" id="mcprevert">되돌리기</button><span class="sp"></span><button class="btn primary" id="mcpsave">저장</button></div><div id="mcpmsg" class="small"></div>'+
-    '<details class="mini"><summary>작성 방법</summary><div class="sub" style="line-height:1.8"><b>auth</b>: <code>knox</code>(내 Knox 토큰) · <code>kerberos</code>(내 Kerberos 티켓, command 방식만) · <code>none</code>(내 인증을 보내지 않음). 적지 않으면 통합 MCP(mcp_server.py)는 knox, 그 밖의 서버는 none입니다.<br>'+
-    'Knox와 Kerberos 서버를 함께 켜 두면 사용자가 <b>내 인증</b>에서 하나를 고릅니다. Kerberos 서버의 <b>env</b>에는 Knox가 아닌 서비스 직접 주소를 넣으세요.<br>'+
-    'env에 적지 않은 주소는 \'서비스 주소\' 탭 값을 씁니다(knox만). 잠시 끄려면 <code>"disabled": true</code>, 비밀값은 <code>${환경변수이름}</code>으로 적으세요.</div></details>'+
-    '<div id="mcplist" style="margin-top:14px"></div><div id="mcpres"></div>'+
-    '<div class="pinst" style="margin-top:14px"><b>도구 실행 테스트 (내 인증으로 실제 실행)</b><div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:6px">'+
-    '<select id="ttsrv" class="btn" aria-label="MCP 서버"></select><input id="tttool" class="btn" style="flex:1;min-width:180px;text-align:left" value="impala_list_databases" placeholder="도구 이름">'+
-    '<input id="ttargs" class="btn" style="flex:2;min-width:200px;text-align:left" value="{}" placeholder=\'인자 JSON (예: {"database":"default"})\'><button class="btn primary" id="ttrun">실행</button></div><div id="ttres"></div></div>';
+  /* MCP: 서버 목록 → 이름을 누르면 구성 정보 */
+  let MCPS=JSON.parse(JSON.stringify(s.mcp_servers||[]));
+  $("smcp").innerHTML='<div class="irow" style="margin-top:0"><span class="sub">등록된 MCP 서버의 도구를 LLM에 알려 줍니다. 이름을 누르면 구성 정보를 보고 고칠 수 있습니다.</span><span class="sp"></span><button class="btn" id="mcpadd">＋ MCP 서버 추가</button></div>'+
+    '<div id="mcplist"></div><div id="mcpedit"></div><div id="mcpres"></div>'+
+    '<div class="pinst" style="margin-top:14px"><b>도구 실행 테스트 (내 Knox 토큰으로 실제 실행)</b><div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:6px">'+
+    '<select id="ttsrv" class="btn"></select><input id="tttool" class="btn" style="flex:1;min-width:180px;text-align:left" value="impala_list_databases" placeholder="도구 이름">'+
+    '<input id="ttargs" class="btn" style="flex:2;min-width:200px;text-align:left" value="{}" placeholder=\'인자 JSON (예: {"database":"default"})\'><button class="btn primary" id="ttrun">실행</button></div><div id="ttres"></div></div>'+
+    '<details class="mini" style="margin-top:12px"><summary>고급: JSON으로 직접 편집</summary><div class="sub">transport: stdio | http | sse. HTTP는 Knox 토큰을 knox_header(기본 X-Knox-Token)로, stdio는 KNOX_TOKEN 환경변수로 넘깁니다. 비밀값은 ${ENV_NAME}.</div>'+
+    '<textarea id="mcpjson" spellcheck="false" style="width:100%;min-height:220px"></textarea><div class="irow"><span class="sp"></span><button class="btn" id="mcpex">HTTP 서버 예시 추가</button><button class="btn primary" id="mcpsave">JSON 저장</button></div></details>';
+  const saveMcps=async msg=>{await api("api/admin/settings/mcp_servers",{method:"PUT",body:JSON.stringify(MCPS)});toast(msg||"MCP 서버 설정을 저장했습니다. 다음 질문부터 적용됩니다");renderMcp()};
   const target=x=>(x.transport||"http")==="stdio"?[x.command||"python",...(x.args||[])].join(" "):(x.url||"");
-  const AUTHN={knox:"🔑 Knox 토큰",kerberos:"🎫 Kerberos",none:"보내지 않음",knox_optional:"Knox (있으면)"};
-  let savedText=s.mcp_text||"";$("mcptext").value=savedText;
   function renderMcp(){
+    $("mcpjson").value=JSON.stringify(MCPS,null,2);
     $("ttsrv").innerHTML=MCPS.map(x=>"<option>"+esc(x.name)+"</option>").join("");
-    $("mcplist").innerHTML=MCPS.length?'<div class="tbl"><table class="mcptbl"><thead><tr><th>이름</th><th>대상</th><th>인증</th><th>상태</th><th></th></tr></thead><tbody>'+
-      MCPS.map(x=>'<tr><td><b>'+esc(x.name)+'</b></td><td style="word-break:break-all">'+esc(target(x))+"</td><td>"+esc(AUTHN[x.auth]||x.auth||"")+"</td><td>"+(x.enabled===false?'<span class="badge">꺼짐</span>':'<span class="badge">사용</span>')+'</td><td style="white-space:nowrap"><button class="btn" data-mtest="'+esc(x.name)+'">연결 테스트</button></td></tr>').join("")+"</tbody></table></div>"
-      :'<div class="empty" style="padding:12px 0">등록된 MCP 서버가 없습니다. 위 칸에 설정을 붙여 넣고 저장하세요.</div>';
+    $("mcplist").innerHTML=MCPS.length?'<div class="tbl"><table class="mcptbl"><thead><tr><th>이름</th><th>방식</th><th>대상</th><th>Knox</th><th>상태</th><th></th></tr></thead><tbody>'+
+      MCPS.map((x,i)=>'<tr><td><button class="mcpname" data-medit="'+i+'">'+esc(x.name)+'</button></td><td>'+esc(x.transport||"http")+'</td><td><span class="addrw" style="margin:0"><input type="password" readonly value="'+esc(target(x))+'" style="border:0;background:none;padding:4px 40px 4px 0;width:100%;font-size:13px;color:var(--fg)"><button type="button" class="eye" data-eye title="보기">'+EYE+"</button></span></td><td>"+(x.require_knox===false?"선택":"필요")+"</td><td>"+(x.enabled===false?'<span class="badge">꺼짐</span>':'<span class="badge">사용</span>')+'</td><td style="white-space:nowrap"><button class="btn" data-mtest="'+esc(x.name)+'">연결 테스트</button></td></tr>').join("")+"</tbody></table></div>"
+      :'<div class="empty" style="padding:12px 0">등록된 MCP 서버가 없습니다. ＋ MCP 서버 추가를 누르세요.</div>';
   }
-  /* 예시는 지금 칸의 mcpServers에 더합니다. 칸을 읽을 수 없으면 바꿔도 되는지 묻습니다 */
-  $("smcp").querySelectorAll("[data-tpl]").forEach(b=>b.onclick=()=>{const add=JSON.parse(TPL[b.dataset.tpl]);let d;
-    try{d=JSON.parse($("mcptext").value.trim()||"{}")}catch(e){if(!confirm("지금 칸의 내용은 JSON으로 읽을 수 없습니다. 예시로 바꿀까요?"))return;d={}}
-    const m=d.mcpServers||(d.mcpServers={});for(const [n,v] of Object.entries(add.mcpServers)){let k=n,i=2;while(m[k])k=n+"_"+i++;m[k]=v}
-    $("mcptext").value=JSON.stringify(d,null,2);$("mcptext").scrollTop=1e6;resBox("mcpmsg",'<div class="sub">예시를 넣었습니다. &lt; &gt; 자리를 실제 값으로 바꾼 뒤 저장하세요.</div>')});
-  $("mcpcopy").onclick=async()=>{try{await navigator.clipboard.writeText($("mcptext").value)}catch(e){$("mcptext").select();document.execCommand("copy")}toast("전체 설정을 복사했습니다")};
-  $("mcprevert").onclick=()=>{$("mcptext").value=savedText;resBox("mcpmsg","")};
-  $("mcpsave").onclick=async()=>{try{const r=await api("api/admin/settings/mcp_servers",{method:"PUT",body:JSON.stringify({text:$("mcptext").value})});
-    MCPS=r.servers;s.mcp_servers=r.servers;savedText=r.text;$("mcptext").value=r.text;resBox("mcpmsg",'<div class="sub">✓ 저장했습니다. MCP 서버 '+MCPS.length+"개 · 다음 질문부터 적용됩니다</div>");renderMcp();loadKnox()}
-    catch(e){resBox("mcpmsg",errHTML(e))}};
-  $("mcplist").onclick=async e=>{const b=e.target.closest("[data-mtest]");if(!b)return;resBox("mcpres",'<span class="spin"></span> 저장된 설정과 내 인증으로 연결 중…');
-    try{const r=await api("api/admin/test/mcp",{method:"POST",body:JSON.stringify({name:b.dataset.mtest})});resBox("mcpres",(r.warn?'<div class="err small">'+esc(r.warn)+"</div>":"")+'<div class="sub">✓ '+esc(b.dataset.mtest)+" · 도구 "+r.tools.length+"개</div>"+tableHTML(["name","description"],r.tools))}catch(err){resBox("mcpres",errHTML(err))}};
+  function editMcp(i){
+    const isNew=i<0,x=isNew?{name:"",transport:"stdio",command:"python",args:["/home/cdsw/src/mcp_server.py"],env:{},enabled:true,require_knox:true}:MCPS[i];
+    $("mcpedit").innerHTML='<div class="pinst" style="margin-top:12px"><b>'+(isNew?"새 MCP 서버":"구성 정보 · "+esc(x.name))+"</b>"+formHTML("mcp",x)+
+      '<div class="irow"><button class="btn" id="mcpcancel">닫기</button>'+(isNew?"":'<button class="btn danger" id="mcpdel">삭제</button>')+'<span class="sp"></span><button class="btn primary" id="mcpok">저장</button></div></div>';
+    $("mcpedit").scrollIntoView({behavior:"smooth",block:"nearest"});
+    $("mcpcancel").onclick=()=>{$("mcpedit").innerHTML=""};
+    if($("mcpdel"))$("mcpdel").onclick=async()=>{if(!confirm(x.name+" MCP 서버를 삭제할까요?"))return;MCPS.splice(i,1);$("mcpedit").innerHTML="";try{await saveMcps("삭제했습니다")}catch(e){toast(e.message)}};
+    $("mcpok").onclick=async()=>{let v;try{v=formVal($("mcpedit"),"mcp")}catch(e){return toast(e.message)}
+      if(!v.name)return toast("이름을 입력하세요");if(MCPS.some((y,j)=>j!==i&&y.name===v.name))return toast("같은 이름의 서버가 있습니다");
+      if(isNew)MCPS.push(v);else MCPS[i]=Object.assign({},MCPS[i],v);
+      try{await saveMcps();$("mcpedit").innerHTML=""}catch(e){toast(e.message);if(isNew)MCPS.pop()}};
+  }
+  $("mcpadd").onclick=()=>editMcp(-1);
+  $("mcplist").onclick=async e=>{const ed=e.target.closest("[data-medit]");if(ed)return editMcp(+ed.dataset.medit);
+    const b=e.target.closest("[data-mtest]");if(!b)return;resBox("mcpres",'<span class="spin"></span> 저장된 설정과 내 Knox 토큰으로 연결 중…');
+    try{const r=await api("api/admin/test/mcp",{method:"POST",body:JSON.stringify({name:b.dataset.mtest})});resBox("mcpres",'<div class="sub">✓ '+esc(b.dataset.mtest)+" · 도구 "+r.tools.length+"개</div>"+tableHTML(["name","description"],r.tools))}catch(err){resBox("mcpres",errHTML(err))}};
+  $("mcpex").onclick=()=>{let l=[];try{l=JSON.parse($("mcpjson").value)}catch(e){}l.push(MCP_EXAMPLE);$("mcpjson").value=JSON.stringify(l,null,2)};
+  $("mcpsave").onclick=async()=>{try{MCPS=JSON.parse($("mcpjson").value);await saveMcps()}catch(e){toast(e instanceof SyntaxError?"JSON 형식 오류: "+e.message:e.message)}};
   $("ttrun").onclick=async()=>{let args;try{args=JSON.parse($("ttargs").value||"{}")}catch(e){return toast("인자 JSON 형식 오류")}
     resBox("ttres",'<span class="spin"></span> 실행 중…');
     try{const r=await api("api/admin/test/tool",{method:"POST",body:JSON.stringify({server:$("ttsrv").value,tool:$("tttool").value.trim(),args})});
@@ -3979,8 +3592,8 @@ function openManage(tab){
   $("view").innerHTML='<div class="thread admin manage"><div class="ahead">'+MI.settings.replace('width="16" height="16"','width="22" height="22"')+'<h2>관리자 설정</h2></div><div class="mgwrap"><nav class="mgtabs">'+
     MG_TABS.map(([k,l])=>'<button class="mgtab" data-mg="'+k+'">'+l+"</button>").join("")+'</nav><div class="mgpane">'+
     mgSec("llm","모델 엔드포인트","Cloudera AI Inference의 OpenAI 호환 엔드포인트. 저장하면 다음 질문부터 바로 적용됩니다.",mgBox("sllm"))+
-    mgSec("mcp","MCP 서버","설정 스크립트를 그대로 붙여 넣어 MCP 서버를 등록합니다. 등록한 서버의 도구를 LLM에 알려 줍니다.",mgBox("smcp"))+
-    mgSec("svc","서비스 주소","통합 MCP(stdio)를 Knox 토큰으로 쓸 때의 기본 CDP 서비스 주소입니다. MCP 설정의 env에 적은 주소가 먼저이고, Kerberos 서버는 env의 주소만 씁니다. 질문할 때마다 MCP를 새로 띄우며 이 값을 넘기므로 앱을 재시작하지 않아도 됩니다.",mgBox("ssvc"))+
+    mgSec("mcp","MCP 서버","등록한 MCP 서버의 도구를 LLM에 알려 줍니다. 저장하면 다음 질문부터 적용됩니다.",mgBox("smcp"))+
+    mgSec("svc","서비스 주소","통합 MCP(stdio)가 쓰는 CDP 서비스 주소입니다. 질문할 때마다 MCP를 새로 띄우며 이 값을 넘기므로 앱을 재시작하지 않아도 됩니다.",mgBox("ssvc"))+
     mgSec("onto","온톨로지 (Atlas)","로그인 후 첫 질문에서 Atlas의 분류 태그·용어집·태그된 테이블/컬럼을 한 번 읽어, 로그아웃할 때까지(최대 보관 시간) 모든 대화의 LLM 지시에 넣습니다. 이름에 업무 지시 표지어가 들어간 분류/용어는 '업무 지시'로 따로 넣습니다.",mgBox("sonto"))+
     mgSec("knox","Knox 토큰 발급","로그인 사용자 계정으로 Knox 토큰을 발급하는 방법과 연결 점검.",mgBox("sknox"))+
     mgSec("ice","Iceberg 채팅 이력","질문·답변, 대화 이벤트, 지시문 버전을 Iceberg 테이블에 쌓습니다.",mgBox("sice"))+
@@ -4011,7 +3624,7 @@ const MI={settings:'<svg width="16" height="16" viewBox="0 0 24 24" fill="none" 
 $("mename").onclick=e=>{e.stopPropagation();popup($("mename"),[
   ...(CFG.isAdmin?[{label:MI.settings+"관리자 설정",run:openManage}]:[]),
   ...(TESTING?[{label:MI.back+"원래 계정("+esc(CFG.realUser)+")으로",run:testStop}]:(CFG.testUsers||[]).map(n=>({label:MI.user+"일반 사용자("+esc(n)+")로 보기",run:()=>testStart(n)}))),
-  {label:MI.key+"내 인증 (Knox · Kerberos)",run:openKnox},"-",
+  {label:MI.key+"Knox 토큰",run:openKnox},"-",
   {label:MI.logout+"로그아웃",danger:true,run:()=>{if(confirm("로그아웃할까요?"))location.href=CFG.logoutUrl}}])};
 if(!CFG.isAdmin)$("adminbtn").lastChild.textContent="내 채팅 기록";
 
@@ -4614,8 +4227,8 @@ new ResizeObserver(placeCGrips).observe(document.querySelector("main"));
 applyW(false);
 
 renderWelcome();applyPrefs();loadConvs().catch(e=>toast(e.message));
-api("api/knox/auto",{method:"POST",body:"{}"}).then(r=>{loadKnox();if(r.mode==="kerberos"){if(!(r.kerberos||{}).ok)toast("Kerberos 티켓이 필요합니다. 왼쪽 아래 '내 인증'에서 받으세요");return}if(r.ok&&r.method!=="existing")toast("로그인 계정("+USER+")으로 Knox 토큰을 발급했습니다");
-  else if(!r.ok&&r.needs_password&&!(r.items||[]).length)toast("Knox 토큰이 필요합니다. 왼쪽 아래 '내 인증'에서 발급하세요")}).catch(()=>loadKnox());
+api("api/knox/auto",{method:"POST",body:"{}"}).then(r=>{loadKnox();if(r.ok&&r.method!=="existing")toast("로그인 계정("+USER+")으로 Knox 토큰을 발급했습니다");
+  else if(!r.ok&&r.needs_password&&!(r.items||[]).length)toast("Knox 토큰이 필요합니다. 왼쪽 아래 'Knox 토큰 발급'에서 발급하세요")}).catch(()=>loadKnox());
 </script>
 <script>
 (function(){
