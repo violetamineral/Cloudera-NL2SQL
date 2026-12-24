@@ -35,6 +35,12 @@ REST 호출(Ranger, Atlas, OpenSearch) 시 Knox 토폴로지마다 허용 방식
 
 ---
 
+### Kerberos로 직접 연결
+`CDP_AUTH=kerberos`면 Knox 토큰 대신 `KRB5CCNAME`의 티켓을 씁니다. REST는 SPNEGO, Impala는 GSSAPI(기본 21050)로 서비스에 바로 연결합니다. HTTP로 띄우면 모든 요청이 서버를 띄운 사람의 티켓으로 실행되므로 **stdio에서만** 동작합니다. 챗봇은 질문한 사용자의 티켓을 넣어 실행합니다.
+- `IMPALA_KRB_SERVICE`(기본 `impala`), `IMPALA_KRB_HOST`(로드밸런서를 거칠 때 principal의 호스트), `IMPALA_USE_HTTP_TRANSPORT`(Kerberos에서는 기본 `false`)
+
+---
+
 ## 3. 환경변수 설정
 
 ### 공통 설정

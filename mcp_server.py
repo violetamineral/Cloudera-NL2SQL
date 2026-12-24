@@ -2,7 +2,7 @@
 CDP 통합 MCP 서버 (Cloudera AI Application 또는 stdio)
 
 Impala(Iceberg), Ranger, Atlas, OpenSearch 도구를 하나의 MCP 서버로 묶습니다.
-모든 호출은 '요청한 사용자의 Knox 토큰'으로 인증하므로, 결과는 그 사용자의 Ranger 권한 안에서만 나옵니다.
+모든 호출은 '요청한 사용자의 Knox 토큰' 또는 Kerberos 티켓으로 인증하므로, 결과는 그 사용자의 Ranger 권한 안에서만 나옵니다.
 
 참고한 서버
   - https://github.com/cloudera/iceberg-mcp-server          (Impala 조회)
@@ -13,6 +13,10 @@ Impala(Iceberg), Ranger, Atlas, OpenSearch 도구를 하나의 MCP 서버로 묶
 Knox 토큰을 받는 순서
   1) HTTP 모드: 요청 헤더 X-Knox-Token (KNOX_TOKEN_HEADER로 이름 변경 가능)
   2) stdio 모드: 환경변수 KNOX_TOKEN (챗봇 앱이 질문마다 사용자 토큰을 넣어 실행합니다)
+
+Kerberos로 연결할 때 (Knox를 거치지 않고 서비스에 바로 연결, stdio 전용)
+  CDP_AUTH=kerberos    KRB5CCNAME의 티켓을 씁니다 (챗봇 앱이 질문한 사용자의 티켓을 넣어 실행합니다)
+  IMPALA_PORT 기본 21050, IMPALA_KRB_SERVICE 기본 impala, IMPALA_KRB_HOST (선택, 로드밸런서를 거칠 때 principal의 호스트)
 
 환경변수
   MCP_TRANSPORT        stdio | http | sse (CAI 앱으로 띄우면 기본 http, 주소는 https://<앱주소>/mcp)
@@ -40,7 +44,9 @@ import functools
 import json
 import os
 import re
+import subprocess
 import time
+from urllib.parse import urlsplit
 
 import requests
 from fastmcp import FastMCP
@@ -58,6 +64,7 @@ TIMEOUT = int(os.environ.get("HTTP_TIMEOUT_SECONDS", "30"))
 MAX_ROWS = int(os.environ.get("MAX_ROWS", "200"))
 MAX_OUT = int(os.environ.get("MAX_OUTPUT_CHARS", "60000"))
 WRITE = _flag("ENABLE_WRITE_TOOLS")
+KERBEROS = os.environ.get("CDP_AUTH", "knox").strip().lower() == "kerberos"
 
 URLS = {
     "ranger": os.environ.get("RANGER_URL", "").rstrip("/"),
@@ -109,6 +116,34 @@ def jwt_claims(tok: str) -> dict:
         return {}
 
 
+def krb_principal() -> str:
+    """KRB5CCNAME 티켓의 주인 (없으면 빈 값)."""
+    try:
+        p = subprocess.run(["klist"], capture_output=True, text=True, timeout=10, env=dict(os.environ, LC_ALL="C"))
+        m = re.search(r"(?:Default principal|Principal):\s*(\S+)", p.stdout)
+        return m.group(1) if m else ""
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def krb_negotiate(host: str) -> str:
+    """내 티켓으로 SPNEGO 헤더를 만듭니다. 한 번만 쓸 수 있어 요청마다 새로 만듭니다."""
+    try:
+        import kerberos
+    except ImportError:
+        raise ServiceError("kerberos 패키지가 없습니다. 앱 로그의 [launch] 메시지를 확인하세요.")
+    try:
+        _, ctx = kerberos.authGSSClientInit(f"HTTP@{host}")
+        kerberos.authGSSClientStep(ctx, "")
+        return "Negotiate " + kerberos.authGSSClientResponse(ctx)
+    except kerberos.GSSError as e:
+        raise ServiceError(f"Kerberos 인증 실패 (HTTP/{host}): {_gss_msg(e)}. 티켓이 없거나 만료됐으면 '내 인증'에서 다시 받으세요.")
+
+
+def _gss_msg(e) -> str:
+    return "; ".join(str(a[0] if isinstance(a, tuple) else a) for a in e.args)[:300]
+
+
 def _out(obj) -> str:
     s = obj if isinstance(obj, str) else json.dumps(obj, ensure_ascii=False, default=str)
     return s if len(s) <= MAX_OUT else s[:MAX_OUT] + "…(잘림)"
@@ -136,6 +171,8 @@ def _auth_kwargs(mode, tok):
 def _send(method, url, params, body, extra):
     headers = {"Accept": "application/json", **extra.get("headers", {})}
     for attempt in range(3):
+        if extra.get("negotiate"):
+            headers["Authorization"] = krb_negotiate(extra["negotiate"])
         try:
             r = requests.request(method, url, params=params, json=body, headers=headers, cookies=extra.get("cookies"),
                                  auth=extra.get("auth"), verify=VERIFY, timeout=TIMEOUT, allow_redirects=False)
@@ -154,8 +191,10 @@ def rest(svc: str, method: str, path: str, params=None, body=None):
     base = URLS.get(svc)
     if not base:
         raise ServiceError(f"{svc} 주소가 설정되지 않았습니다 ({svc.upper()}_URL).")
-    tok = knox_token()
-    if tok:
+    tok = "" if KERBEROS else knox_token()
+    if KERBEROS:
+        attempts = [("kerberos", {"negotiate": urlsplit(base).hostname})]
+    elif tok:
         first = _GOOD_MODE.get(svc) or os.environ.get(f"{svc.upper()}_AUTH_MODE", KNOX_AUTH_MODE).lower()
         modes = [first] + [m for m in ("passcode", "bearer", "cookie", "basic") if m != first]
         pc = knox_passcode()
@@ -171,6 +210,9 @@ def rest(svc: str, method: str, path: str, params=None, body=None):
             _GOOD_MODE[svc] = mode
             break
     if r.status_code in (301, 302, 303, 307, 401):  # Knox는 인증 실패 시 로그인 페이지로 넘기기도 합니다
+        if KERBEROS:
+            raise ServiceError(f"{svc} 인증 실패(HTTP {r.status_code}): 이 주소가 Kerberos(SPNEGO)를 받는 서비스 직접 주소인지, "
+                               f"사용자({krb_principal() or '티켓 없음'})가 등록돼 있는지 확인하세요.")
         raise ServiceError(f"{svc} 인증 실패(HTTP {r.status_code}): Knox 토큰이 만료됐거나 이 경로에서 허용되지 않습니다.")
     if r.status_code == 403:
         body = re.sub(r"<[^>]+>", " ", r.text or "")
@@ -203,13 +245,17 @@ def tool(enabled=True):
 
 @tool()
 def whoami() -> str:
-    """현재 요청의 Knox 토큰 사용자(sub), 만료 시각, 사용 가능한 서비스 목록을 돌려줍니다."""
+    """현재 요청의 인증 사용자(Knox 토큰 또는 Kerberos 티켓), 만료 시각, 사용 가능한 서비스 목록을 돌려줍니다."""
+    services = {"impala": bool(IMPALA_HOST), **{k: bool(v) for k, v in URLS.items()}}
+    if KERBEROS:
+        p = krb_principal()
+        return {"knox_user": p.split("@")[0].split("/")[0] or None, "auth": "kerberos", "principal": p or None,
+                "has_token": bool(p), "services": services}
     tok = knox_token()
     c = jwt_claims(tok) if tok else {}
     return {"knox_user": c.get("sub"), "issuer": c.get("iss"),
             "expires_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(c["exp"])) if c.get("exp") else None,
-            "has_token": bool(tok),
-            "services": {"impala": bool(IMPALA_HOST), **{k: bool(v) for k, v in URLS.items()}}}
+            "has_token": bool(tok), "services": services}
 
 
 # ---------------------------------------------------------------------------
@@ -223,6 +269,8 @@ _IDENT = re.compile(r"^[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)?$")
 def _impala():
     """연결 + 세션 열기까지 해 보고, 실패하면 다음 인증 방식으로 (impyla는 세션을 열 때 실제로 인증합니다)."""
     from impala.dbapi import connect
+    if KERBEROS:
+        return _impala_kerberos(connect)
     kw = dict(host=IMPALA_HOST, port=int(os.environ.get("IMPALA_PORT", "443")),
               database=os.environ.get("IMPALA_DATABASE", "default"),
               use_http_transport=_flag("IMPALA_USE_HTTP_TRANSPORT", "true"),
@@ -257,6 +305,33 @@ def _impala():
             except Exception:  # noqa: BLE001
                 pass
     raise ServiceError(f"Impala 연결 실패 [{', '.join(errors)}]. 상태 확인: {_impala_http_status()}")
+
+
+def _impala_kerberos(connect):
+    """Impala에 Kerberos로 바로 연결합니다 (기본: HS2 바이너리 21050. IMPALA_USE_HTTP_TRANSPORT=true면 HTTP)."""
+    http = _flag("IMPALA_USE_HTTP_TRANSPORT", "false")
+    kw = dict(host=IMPALA_HOST, port=int(os.environ.get("IMPALA_PORT") or 21050), auth_mechanism="GSSAPI",
+              kerberos_service_name=os.environ.get("IMPALA_KRB_SERVICE") or "impala",
+              database=os.environ.get("IMPALA_DATABASE") or "default", use_ssl=_flag("IMPALA_USE_SSL", "true"),
+              timeout=int(os.environ.get("IMPALA_TIMEOUT", "300")))
+    if os.environ.get("IMPALA_KRB_HOST"):
+        kw["krb_host"] = os.environ["IMPALA_KRB_HOST"]
+    if http:
+        kw.update(use_http_transport=True, http_path=os.environ.get("IMPALA_HTTP_PATH") or "cliservice")
+    if os.environ.get("CA_BUNDLE"):
+        kw["ca_cert"] = os.environ["CA_BUNDLE"]
+    conn = None
+    try:
+        conn = connect(**kw)
+        conn.cursor().close()
+        return conn
+    except Exception as e:  # noqa: BLE001
+        try:
+            conn and conn.close()
+        except Exception:  # noqa: BLE001
+            pass
+        raise ServiceError(f"Impala Kerberos 연결 실패 ({kw['host']}:{kw['port']}, 사용자 {krb_principal() or '티켓 없음'}): "
+                           f"{type(e).__name__}: {str(e)[:300]}")
 
 
 def _impala_http_status() -> str:
@@ -294,7 +369,7 @@ def run_sql(sql: str, max_rows: int = MAX_ROWS) -> dict:
         rows = rows[:max_rows]
         return {"columns": cols, "rows": [dict(zip(cols, [None if v is None else str(v) for v in r])) for r in rows],
                 "row_count": len(rows), "truncated": truncated,
-                "effective_user": jwt_claims(knox_token()).get("sub") or os.environ.get("IMPALA_USER")}
+                "effective_user": krb_principal() if KERBEROS else jwt_claims(knox_token()).get("sub") or os.environ.get("IMPALA_USER")}
     finally:
         conn.close()
 
@@ -851,6 +926,8 @@ except Exception:  # noqa: BLE001
 
 def main():
     transport = os.environ.get("MCP_TRANSPORT") or ("http" if os.environ.get("CDSW_APP_PORT") else "stdio")
+    if KERBEROS and transport != "stdio":  # HTTP로 띄우면 모든 요청이 서버를 띄운 사람의 티켓으로 실행됩니다
+        raise SystemExit("CDP_AUTH=kerberos는 stdio에서만 쓸 수 있습니다.")
     if transport == "stdio":
         try:
             mcp.run(show_banner=False)
