@@ -162,6 +162,23 @@ def _find_mcp_script() -> str:
     return "mcp_server.py"
 
 
+def _load_en() -> dict:
+    """화면 영어 문구 (i18n_en.tsv: 한국어<탭>영어, §와 {0}은 바뀌는 값)."""
+    try:
+        with open(os.path.join(_HERE, "i18n_en.tsv"), encoding="utf-8") as f:
+            return dict(x.rstrip("\n").split("\t", 1) for x in f if "\t" in x)
+    except OSError:
+        return {}
+
+
+EN = _load_en()
+ANSWER_EN = """[Answer language: English]
+The user chose the English screen. This overrides every earlier rule about language.
+- Write the whole final answer in English, including table headers, even when the question or data is Korean.
+- In SQL, use English aliases in backticks (e.g. `Branch`, `Total commission`) instead of Korean ones.
+- Keep data values such as branch or person names exactly as stored. Write amounts in won as KRW 57,517."""
+
+
 def _env_json(name, default):
     try:
         return json.loads(os.environ.get(name, "") or "null") or default
@@ -1591,7 +1608,7 @@ async def load_table_meta(route, messages, c, ctxinfo=None):
 
 
 META_TOOLS = {"whoami", "impala_list_databases", "impala_list_tables", "impala_describe_table"}  # 값이 아닌 구조만 보는 도구
-AMOUNT = re.compile(r"\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?\s*(?:원|%|억|만\s*원|건|명|주|달러)")
+AMOUNT = re.compile(r"\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?\s*(?:원|%|억|만\s*원|건|명|주|달러|won|KRW|USD|rows|records|customers|accounts|people)")
 MUST_QUERY = ("방금 답변에는 이번 질문에서 조회하지 않은 숫자가 들어 있습니다. 앞 대화의 숫자를 다시 쓰거나 암산·추정하지 말고, "
               "지금 impala_execute_query 같은 조회 도구로 실제 값을 확인한 뒤 답을 다시 작성하세요. "
               "합계·평균·건수도 SQL로 계산하세요. 조회할 수 없으면 숫자를 쓰지 말고 이유를 설명하세요. 이 지시는 답변에서 언급하지 마세요.")
@@ -1654,6 +1671,9 @@ async def run_agent(trace_id, messages, servers, knox_token, knox_warn, ctxinfo=
             messages[0]["content"] += "\n\n" + ONTO_GUIDE + "\n\n[온톨로지 · 업무 지시 (Atlas)]\n" + onto
         if meta:
             messages[0]["content"] += "\n\n[이번 질문과 관련된 테이블 · 컬럼 설명 (Atlas)] 괄호 안이 컬럼 설명과 코드값입니다\n" + meta
+        english = (ctxinfo or {}).get("lang") == "en"
+        if english:
+            messages[0]["content"] += "\n\n" + ANSWER_EN
         hide = set(INTERNAL_TOOLS) | (EXPLORE_TOOLS if meta and named and
                                       get_settings()["atlas_ctx"].get("hide_explore_tools", True) else set())
         tools = [t for t in tools if route[t["function"]["name"]][1] not in hide]
@@ -1731,7 +1751,7 @@ async def run_agent(trace_id, messages, servers, knox_token, knox_warn, ctxinfo=
                 emit({"kind": "tool", "name": real, "agent": srv_name, "sql": _short(sql, 4000), "result": result,
                       "files": [], "failed": failed or bool(result.get("error"))})
                 messages.append({"role": "tool", "tool_call_id": tc.get("id") or fq, "name": fq,
-                                 "content": scrub(text)[:max_chars] + ("" if failed else _header_note(sql, result))})
+                                 "content": scrub(text)[:max_chars] + ("" if failed or english else _header_note(sql, result))})
 
 
 def _run_thread(trace_id, messages, servers, knox_token, knox_warn, ctxinfo=None):
@@ -1798,7 +1818,7 @@ def start_run(user, conv, turn, question) -> str:
         _emit(trace_id, {"kind": "task", "text": f"⚠ {warn} (인증이 필요한 MCP는 건너뜁니다)"})
     log.info("run start %s user=%s auth=%s as=%s servers=%d", trace_id[:8], user, mode, knox_user, len(servers))
     threading.Thread(target=_run_thread, args=(trace_id, messages, servers, cred, warn,
-                                               {"user": user, "conv_id": conv["id"], "knox_user": knox_user}), daemon=True,
+                                               {"user": user, "conv_id": conv["id"], "knox_user": knox_user, "lang": turn.get("lang")}), daemon=True,
                      name=f"run-{trace_id[:8]}").start()
     return trace_id
 
@@ -1870,7 +1890,7 @@ def index():
            "logoutUrl": "logout", "isAdmin": is_admin(user), "monitorBase": "",
            "realUser": real, "realIsAdmin": is_admin(real), "testUsers": TEST_USERS if is_admin(real) else [],
            "suggestions": [str(x) for x in SUGGESTIONS][:30], "timeoutSec": RUN_TIMEOUT_SEC}
-    return (PAGE.replace("{{CFG}}", json.dumps(cfg))
+    return (PAGE.replace("{{CFG}}", json.dumps(cfg)).replace("{{EN}}", json.dumps(EN, ensure_ascii=False).replace("</", "<\\/"))
             .replace("{{BRAND}}", BRAND_HTML).replace("{{LOGO}}", LOGO_HTML).replace("{{USER}}", user)
             .replace("{{TITLE}}", html.escape(APP_TITLE)).replace("{{SUB}}", html.escape(APP_SUB)))
 
@@ -2362,12 +2382,14 @@ def ontology_preview():
 def ask(conv_id):
     user = current_user()
     conv = _conv(user, conv_id)
-    question = ((request.get_json(silent=True) or {}).get("question") or "").strip()
+    body = request.get_json(silent=True) or {}
+    question = (body.get("question") or "").strip()
     if not question:
         return jsonify(error="질문을 입력하세요."), 400
     if any(t.get("status") == "running" for t in conv["turns"]):
         return jsonify(error="이전 질문이 아직 실행 중입니다."), 409
-    turn = {"id": uuid.uuid4().hex[:12], "question": question, "status": "running", "started_at": time.time()}
+    turn = {"id": uuid.uuid4().hex[:12], "question": question, "status": "running", "started_at": time.time(),
+            "lang": "en" if body.get("lang") == "en" else "ko"}
     with _LOCK:
         first = not conv["turns"]
         try:
@@ -2893,6 +2915,14 @@ def chart_spec(cols, rows):
     return {"label": lc, "labels": [str(get(r, li, lc)) for r in rows], "series": series}
 
 
+X_EN = {"결과": "Result", "질문·답변": "Q&A", "질문": "Question", "답변": "Answer", "사용자": "User", "내려받은 시각": "Downloaded at",
+        "자연어 분석 결과": "Analysis result", "요약": "Summary", "차트": "Chart"}
+
+
+def _xt(d, k):
+    return X_EN.get(k, k) if d.get("lang") == "en" else k
+
+
 def _md_lines(md_text):
     """마크다운 답변을 문단/글머리 목록으로 (표와 코드 블록은 제외)."""
     out, in_code = [], False
@@ -2922,7 +2952,7 @@ def export_xlsx(d) -> bytes:
     from openpyxl.utils import get_column_letter
     wb = Workbook()
     ws = wb.active
-    ws.title = "결과"
+    ws.title = _xt(d, "결과")
     cols, rows = d.get("columns") or [], d.get("rows") or []
     spec = chart_spec(cols, rows)
     numeric = {s["name"] for s in (spec or {}).get("series", [])}
@@ -2937,7 +2967,7 @@ def export_xlsx(d) -> bytes:
     ws.freeze_panes = "A2"
     if spec and rows:
         ch = LineChart() if d.get("chart_type") == "line" else BarChart()
-        ch.title, ch.height, ch.width = d.get("title") or "결과", 9, 22
+        ch.title, ch.height, ch.width = d.get("title") or _xt(d, "결과"), 9, 22
         li = cols.index(spec["label"]) + 1
         for k, s in enumerate(spec["series"]):
             ci = cols.index(s["name"]) + 1
@@ -2954,9 +2984,9 @@ def export_xlsx(d) -> bytes:
         else:
             ch.legend = None  # 시리즈가 하나면 범례 없음 (차트 제목·축으로 충분)
         ws.add_chart(ch, f"{get_column_letter(len(cols) + 2)}2")
-    info = wb.create_sheet("질문·답변")
-    for k, v in [("질문", d.get("question")), ("답변", d.get("answer")), ("SQL", "\n\n".join(d.get("sql") or [])),
-                 ("사용자", d.get("user")), ("내려받은 시각", _ts())]:
+    info = wb.create_sheet(_xt(d, "질문·답변"))
+    for k, v in [(_xt(d, "질문"), d.get("question")), (_xt(d, "답변"), d.get("answer")), ("SQL", "\n\n".join(d.get("sql") or [])),
+                 (_xt(d, "사용자"), d.get("user")), (_xt(d, "내려받은 시각"), _ts())]:
         info.append([k, v or ""])
     info.column_dimensions["A"].width, info.column_dimensions["B"].width = 14, 110
     for row in info.iter_rows():
@@ -2973,12 +3003,12 @@ def export_docx(d) -> bytes:
     from docx.shared import Pt, RGBColor
     doc = Document()
     doc.styles["Normal"].font.size = Pt(10.5)
-    doc.add_heading(d.get("title") or "자연어 분석 결과", level=1)
+    doc.add_heading(d.get("title") or _xt(d, "자연어 분석 결과"), level=1)
     meta = doc.add_paragraph()
     meta.add_run(f"{_ts()} · {d.get('user') or ''}").font.color.rgb = RGBColor(0x6B, 0x68, 0x80)
-    doc.add_heading("질문", level=2)
+    doc.add_heading(_xt(d, "질문"), level=2)
     doc.add_paragraph(d.get("question") or "")
-    doc.add_heading("답변", level=2)
+    doc.add_heading(_xt(d, "답변"), level=2)
     for kind, text in _md_lines(d.get("answer")):
         if kind == "h":
             doc.add_heading(text, level=3)
@@ -2986,7 +3016,7 @@ def export_docx(d) -> bytes:
             doc.add_paragraph(text, style="List Bullet" if kind == "li" else None)
     cols, rows = d.get("columns") or [], d.get("rows") or []
     if cols and rows:
-        doc.add_heading("결과", level=2)
+        doc.add_heading(_xt(d, "결과"), level=2)
         t = doc.add_table(rows=1, cols=len(cols))
         t.style = "Light Grid Accent 1"
         for i, c in enumerate(cols):
@@ -2996,7 +3026,7 @@ def export_docx(d) -> bytes:
             for i, c in enumerate(cols):
                 cells[i].text = _xcell(r, i, c)
         if len(rows) > 500:
-            doc.add_paragraph(f"(전체 {len(rows):,}행 중 500행만 넣었습니다. 전체는 엑셀로 받으세요.)")
+            doc.add_paragraph(f"(First 500 of {len(rows):,} rows. Download Excel for all rows.)" if d.get("lang") == "en" else f"(전체 {len(rows):,}행 중 500행만 넣었습니다. 전체는 엑셀로 받으세요.)")
     for q in d.get("sql") or []:
         doc.add_heading("SQL", level=2)
         p = doc.add_paragraph()
@@ -3026,7 +3056,7 @@ def export_pptx(d) -> bytes:
 
     blank = prs.slide_layouts[6]
     s = prs.slides.add_slide(blank)  # 표지
-    title_box(s, d.get("title") or "자연어 분석 결과", 34)
+    title_box(s, d.get("title") or _xt(d, "자연어 분석 결과"), 34)
     tf = s.shapes.add_textbox(Inches(0.6), Inches(1.6), Inches(12), Inches(3)).text_frame
     tf.word_wrap = True
     tf.text = d.get("question") or ""
@@ -3037,7 +3067,7 @@ def export_pptx(d) -> bytes:
     lines = [t for k, t in _md_lines(d.get("answer")) if k != "h"][:10]
     if lines:  # 요약
         s = prs.slides.add_slide(blank)
-        title_box(s, "요약")
+        title_box(s, _xt(d, "요약"))
         tf = s.shapes.add_textbox(Inches(0.6), Inches(1.4), Inches(12), Inches(5.6)).text_frame
         tf.word_wrap = True
         for i, t in enumerate(lines):
@@ -3047,7 +3077,7 @@ def export_pptx(d) -> bytes:
     cols, rows = d.get("columns") or [], d.get("rows") or []
     if cols and rows:  # 결과 표 (슬라이드에 들어가는 만큼)
         s = prs.slides.add_slide(blank)
-        title_box(s, "결과" + (f" (상위 15행 / 전체 {len(rows):,}행)" if len(rows) > 15 else ""))
+        title_box(s, _xt(d, "결과") + ((f" (first 15 of {len(rows):,} rows)" if d.get("lang") == "en" else f" (상위 15행 / 전체 {len(rows):,}행)") if len(rows) > 15 else ""))
         shown, cc = rows[:15], cols[:8]
         tbl = s.shapes.add_table(len(shown) + 1, len(cc), Inches(0.6), Inches(1.4), Inches(12.1), Inches(0.4) * (len(shown) + 1)).table
         for i, c in enumerate(cc):
@@ -3063,7 +3093,7 @@ def export_pptx(d) -> bytes:
     spec = chart_spec(cols, rows)
     if spec:  # 편집 가능한 차트
         s = prs.slides.add_slide(blank)
-        title_box(s, d.get("title") or "차트")
+        title_box(s, d.get("title") or _xt(d, "차트"))
         cd = CategoryChartData()
         cd.categories = spec["labels"][:60]
         for ser in spec["series"]:
@@ -3431,6 +3461,8 @@ table{font-size:13px}th{background:#ededfb;font-size:12px}.dark th{background:#2
 .a .adm{border-top:1px dashed #b9b6d9;margin-top:16px;padding-top:9px;font-size:11.5px}.a .adm button,.a .adm .sub{font-size:11.5px}.dark .a .adm{border-top-color:#4b4680}.a{margin-bottom:38px}
 .a .md .hv{font-weight:700;color:#3d3dd1;font-variant-numeric:tabular-nums}.dark .a .md .hv{color:#b3b4ff}
 .rvtable.kpi-hide{display:none!important}.cval{fill:var(--fg);font-weight:600;paint-order:stroke;stroke:var(--bg);stroke-width:3px;stroke-linejoin:round;pointer-events:none;font-variant-numeric:tabular-nums}
+.langrow{display:flex;align-items:center;justify-content:space-between;gap:14px;padding:6px 10px;font-size:13px}.langseg{display:inline-flex;border:1px solid var(--line);border-radius:8px;padding:2px}
+.langrow>span{white-space:nowrap}.langseg button{white-space:nowrap;padding:3px 10px;border-radius:6px;font-size:12.5px;color:var(--muted)}.langseg button.on{background:var(--blue);color:#fff}
 </style></head>
 <body>
 <aside id="side">
@@ -3456,6 +3488,7 @@ table{font-size:13px}th{background:#ededfb;font-size:12px}.dark th{background:#2
     <div style="flex:1"></div>
     <div class="menuwrap"><button class="iconbtn" id="settings" title="표시 설정"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1Z"/></svg></button>
       <div class="menu" id="menu">
+        <div class="langrow" data-raw><span>언어 · Language</span><div class="langseg"><button type="button" data-lang="ko">한국어</button><button type="button" data-lang="en">English</button></div></div><hr>
         <label><input type="checkbox" id="optHistory"> 채팅 이력 표시</label>
         <label><input type="checkbox" id="optUser"> 로그인 사용자 표시</label>
         <hr><div class="range">채팅 기록 창 너비 <span id="sideVal"></span><input type="range" id="sideW" min="200" max="480" step="10"></div>
@@ -3479,6 +3512,34 @@ table{font-size:13px}th{background:#ededfb;font-size:12px}.dark th{background:#2
 <div class="modal" id="dlg"><div class="in dlg"><div class="hd"><span id="dtitle"></span></div><div class="bd" id="dbody"></div><div class="ft"><button class="btn" id="dcancel">취소</button><button class="btn primary" id="dok">저장</button></div></div></div>
 <div class="toast" id="toast"></div>
 <script>
+/* ---------- 언어: 브라우저 언어가 한국어면 한국어, 아니면 영어. 톱니바퀴 메뉴에서 바꾸면 이 브라우저에 기억 ---------- */
+const EN={{EN}};
+const LANG=(()=>{let v=null;try{v=localStorage.getItem("lang")}catch(e){}return v==="ko"||v==="en"?v:/^ko\b/i.test(navigator.language||"")?"ko":"en"})();
+const LOCALE=LANG==="ko"?"ko-KR":"en-US";document.documentElement.lang=LANG;
+const EN_PAT=Object.entries(EN).filter(([k])=>k.includes("§")).sort((a,b)=>b[0].length-a[0].length).map(([k,v])=>[new RegExp("^"+k.split("§").map(x=>x.replace(/[.*+?^${}()|[\]\\]/g,"\\$&")).join("([\\s\\S]+?)")+"$"),v]);
+const HAN=/[가-힣]/;
+function tr(s){  // 한국어 문장이 곧 번역 키입니다. 번역이 없으면 그대로 둡니다
+  s=String(s??"");if(LANG!=="en"||!HAN.test(s))return s;
+  const m=s.match(/^([\s·]*)([\s\S]*?)([\s·]*)$/),t=m[2].replace(/\s+/g," ");let r=Object.hasOwn(EN,t)&&!t.includes("§")?EN[t]:null;
+  if(r===null)for(const [re,v] of EN_PAT){const g=re.exec(t);if(g&&!g.slice(1).some(x=>x.includes(" · "))){r=v.replace(/\{(\d)\}/g,(_,i)=>tr(g[+i+1]));break}}
+  if(r===null&&t.includes(" · "))r=t.split(" · ").map(tr).join(" · ");
+  if(r===null){const g=/^([^\p{L}\p{N}(]+)(\S[\s\S]*)$/u.exec(t);if(g){const w=tr(g[2]);if(w!==g[2])r=g[1]+w}}  // 앞에 붙은 ✓ ⏱ 같은 기호
+  return r===null?s:m[1]+r+m[3];
+}
+const RAW=".ubub,.md:not(.err),.rhead h3:not([data-ui]),.conv>span,.pname,textarea,pre,code,.prow>span,.ptitle h1,.pinst>div,.chip,.rfh b,.rfd td,.steps .tbl,.kv,.why,.thoughts,#mename,#alist td,#pchip,[data-raw]",UI_IN=".cp,tr.sum,.cite,.kpi-warn,.pop,.vtabs,[data-ui]";
+const isRaw=el=>{const u=el.closest(UI_IN),r=el.closest(RAW);return r&&!(u&&r.contains(u))};
+function trNode(n){
+  if(n.nodeType===3){const p=n.parentElement;if(!p||!HAN.test(n.data)||/^(SCRIPT|STYLE)$/.test(p.tagName)||isRaw(p))return;
+    const c=p.closest(".rfc"),v=c?n.data.replace(/^[^·]+(?= · )/,x=>tr(x)):tr(n.data);if(v!==n.data)n.data=v;return}
+  if(n.nodeType!==1)return;
+  for(const el of [n,...n.querySelectorAll("[title],[placeholder],[aria-label]")])for(const k of ["title","placeholder","aria-label"]){const v=el.getAttribute(k);if(v&&HAN.test(v)&&!el.closest(".rfc,.conv")){const w=tr(v);if(w!==v)el.setAttribute(k,w)}}
+  const w=document.createTreeWalker(n,NodeFilter.SHOW_TEXT),L=[];while(w.nextNode())L.push(w.currentNode);L.forEach(trNode);
+}
+if(LANG==="en"){
+  document.title=tr(document.title);trNode(document.body);
+  new MutationObserver(ms=>ms.forEach(m=>m.type==="childList"?m.addedNodes.forEach(trNode):m.type==="attributes"?trNode(m.target):trNode(m.target))).observe(document.body,{childList:true,subtree:true,characterData:true,attributes:true,attributeFilter:["title","placeholder","aria-label"]});
+  for(const k of ["confirm","prompt"]){const f=window[k].bind(window);window[k]=(m,...a)=>f(tr(m),...a)}
+}
 const USER="{{USER}}";const CFG={{CFG}};
 const $=id=>document.getElementById(id);
 const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
@@ -3504,6 +3565,8 @@ function applyPrefs(){
 }
 $("optHistory").onchange=e=>{showHistory=e.target.checked;savePref("showHistory",showHistory);applyPrefs()};
 $("optUser").onchange=e=>{showUser=e.target.checked;savePref("showUser",showUser);applyPrefs()};
+document.querySelectorAll("[data-lang]").forEach(b=>{b.classList.toggle("on",b.dataset.lang===LANG);b.setAttribute("aria-pressed",b.dataset.lang===LANG);
+  b.onclick=()=>{if(b.dataset.lang===LANG)return;try{localStorage.setItem("lang",b.dataset.lang);sessionStorage.setItem("resume",JSON.stringify({conv:cur&&!adminMode?cur.id:null,q:$("q").value}))}catch(e){}location.reload()}});
 $("settings").onclick=e=>{e.stopPropagation();$("menu").classList.toggle("show")};
 document.addEventListener("click",e=>{if(!e.target.closest(".menu"))$("menu").classList.remove("show")});
 document.querySelectorAll("[data-logout]").forEach(a=>{a.href=CFG.logoutUrl;a.onclick=e=>{if(!confirm("로그아웃할까요?"))e.preventDefault()}});
@@ -3579,7 +3642,7 @@ document.addEventListener("click",e=>{if(e.target.classList.contains("cp")){navi
 let convs=[],projects=[],cur=null,curProject=null,adminMode=false,polling=null;
 const openProjects=new Set((()=>{try{return JSON.parse(localStorage.getItem("openProjects")||"[]")}catch(e){return []}})());
 const saveOpen=()=>{try{localStorage.setItem("openProjects",JSON.stringify([...openProjects]))}catch(e){}};
-const SUGGEST=CFG.suggestions||[];
+const SUGGEST=(CFG.suggestions||[]).map(tr);
 const projName=id=>(projects.find(p=>p.id===id)||{}).name;
 const ICON={folder:'<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg>',
   download:'<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 21h14"/></svg>',
@@ -3695,7 +3758,7 @@ function renderWelcome(){
     $("view").innerHTML='<div class="welcome projhome"><div class="ptitle">'+ICON.folder+"<h1>"+esc(p.name)+'</h1><button class="iconbtn" id="pedit" title="이름·지침 편집">✎</button></div>'+
       (p.instructions?'<div class="pinst"><b>프로젝트 지침</b><div>'+esc(p.instructions)+"</div></div>":'<button class="link" id="paddinst">＋ 프로젝트 지침 추가</button>')+
       '<div class="sub" style="margin:22px 0 8px;text-align:left">이 프로젝트의 채팅 '+list.length+"개</div>"+
-      '<div class="plist">'+(list.length?list.map(c=>'<button class="prow" data-id="'+c.id+'"><span>'+esc(c.title)+'</span><small>'+new Date((c.updated||0)*1000).toLocaleString("ko-KR",{month:"numeric",day:"numeric",hour:"2-digit",minute:"2-digit"})+"</small></button>").join(""):'<div class="empty" style="padding:14px">아래 입력창에 질문하면 이 프로젝트에 채팅이 만들어집니다.</div>')+"</div></div>";
+      '<div class="plist">'+(list.length?list.map(c=>'<button class="prow" data-id="'+c.id+'"><span>'+esc(c.title)+'</span><small>'+new Date((c.updated||0)*1000).toLocaleString(LOCALE,{month:"numeric",day:"numeric",hour:"2-digit",minute:"2-digit"})+"</small></button>").join(""):'<div class="empty" style="padding:14px">아래 입력창에 질문하면 이 프로젝트에 채팅이 만들어집니다.</div>')+"</div></div>";
     $("pedit").onclick=()=>editProject(p.id);if($("paddinst"))$("paddinst").onclick=()=>editProject(p.id);
     $("view").querySelectorAll(".prow").forEach(b=>b.onclick=()=>openConv(b.dataset.id));
     return;
@@ -3722,7 +3785,7 @@ async function loadInstr(){
   try{const r=await api("api/admin/instructions");$("itext").value=r.text||"";$("itext").maxLength=r.max;instrInfo(r.updated);$("ipath").textContent=r.path}
   catch(e){$("iinfo").textContent=e.message}
 }
-const instrInfo=u=>{$("iinfo").textContent=($("itext").value.length).toLocaleString()+"자"+(u?" · 저장 "+new Date(u*1000).toLocaleString("ko-KR"):" · 아직 없음")};
+const instrInfo=u=>{$("iinfo").textContent=($("itext").value.length).toLocaleString()+"자"+(u?" · 저장 "+new Date(u*1000).toLocaleString(LOCALE):" · 아직 없음")};
 function bindInstr(){
   $("ifile").onclick=async()=>{try{const t=await pickTextFile();$("itext").value=t;instrInfo();toast("파일 내용을 불러왔습니다. 저장을 눌러 적용하세요")}catch(e){toast(e.message)}};
   $("isave").onclick=async()=>{try{const r=await api("api/admin/instructions",{method:"PUT",body:JSON.stringify({text:$("itext").value})});instrInfo(r.updated);toast("업무 지시문을 저장했습니다. 다음 질문부터 적용됩니다")}catch(e){toast(e.message)}};
@@ -3752,7 +3815,7 @@ function bindAuthTabs(){
     catch(e){$("kres").innerHTML='<div class="err small">'+esc(e.message)+"</div>"}};
 }
 function openKerberos(k){
-  const t=k.kerberos||{},d=x=>x?new Date(x*1000).toLocaleString("ko-KR"):"-";
+  const t=k.kerberos||{},d=x=>x?new Date(x*1000).toLocaleString(LOCALE):"-";
   $("mbody").innerHTML=authTabs(k)+'<div class="sub" style="margin-bottom:8px">Knox를 거치지 않고 Impala·Atlas·Ranger에 <b>내 Kerberos 티켓</b>으로 바로 연결합니다. 조회 결과는 내 Ranger 권한 안에서만 나옵니다.</div>'+
     (t.ok?'<div class="kv"><span>사용자</span><b>'+esc(t.principal)+'</b></div><div class="kv"><span>만료</span><b>'+d(t.exp)+(t.renew>t.exp?" (자동 연장 "+d(t.renew)+"까지)":"")+'</b></div><div class="kv"><span>티켓</span><b>'+(t.source==="cai"?"Cloudera AI의 내 Hadoop Authentication 티켓":"비밀번호로 받은 티켓")+"</b></div>"
       :'<div class="err small">'+esc(t.warn||"Kerberos 티켓이 없습니다.")+"</div>")+
@@ -3773,7 +3836,7 @@ function openKnox(){
   $("mbody").innerHTML=authTabs(k)+'<div class="sub" style="margin-bottom:8px">MCP 도구(Impala·Ranger·Atlas·OpenSearch)는 선택한 Knox 토큰 사용자의 권한으로 실행됩니다. 토큰은 '+
     (k.persist?"서버 파일(권한 600)":"앱 메모리(앱을 다시 시작하면 지워짐)")+"에만 보관되고 LLM에는 보내지 않습니다.</div>"+
     '<div class="tbl"><table><thead><tr><th>사용</th><th>이름</th><th>Knox 사용자</th><th>만료</th><th>토큰</th><th></th></tr></thead><tbody>'+
-    (k.items.length?k.items.map(i=>'<tr><td><input type="radio" name="kact" data-kact="'+i.id+'"'+(i.active?" checked":"")+"></td><td>"+esc(i.label)+({auto_sso:" <span class='badge'>SSO</span>",auto_doas:" <span class='badge'>자동</span>",auto_login:" <span class='badge'>로그인</span>"}[i.source]||"")+"</td><td><b>"+esc(i.sub||"-")+'</b></td><td class="'+(i.expired?"err":"")+'">'+(i.exp?new Date(i.exp*1000).toLocaleString("ko-KR"):"-")+(i.expired?" (만료)":"")+"</td><td><code>"+esc(i.hint)+'</code></td><td><button class="rowdel" data-kdel="'+i.id+'" title="삭제">🗑</button></td></tr>').join("")
+    (k.items.length?k.items.map(i=>'<tr><td><input type="radio" name="kact" data-kact="'+i.id+'"'+(i.active?" checked":"")+"></td><td>"+esc(i.label)+({auto_sso:" <span class='badge'>SSO</span>",auto_doas:" <span class='badge'>자동</span>",auto_login:" <span class='badge'>로그인</span>"}[i.source]||"")+"</td><td><b>"+esc(i.sub||"-")+'</b></td><td class="'+(i.expired?"err":"")+'">'+(i.exp?new Date(i.exp*1000).toLocaleString(LOCALE):"-")+(i.expired?" (만료)":"")+"</td><td><code>"+esc(i.hint)+'</code></td><td><button class="rowdel" data-kdel="'+i.id+'" title="삭제">🗑</button></td></tr>').join("")
       :'<tr><td colspan="6" class="sub">등록된 토큰이 없습니다.</td></tr>')+"</tbody></table></div>"+
     '<div class="pinst" style="margin:12px 0"><b>로그인 계정으로 발급</b><div style="display:flex;gap:8px;align-items:center;margin-top:6px;flex-wrap:wrap">'+
     '<span style="font-weight:600">'+esc(USER)+'</span><button class="btn" id="kauto">자동 발급</button>'+
@@ -3964,7 +4027,7 @@ async function loadAdminList(){
     $("astats").textContent="채팅 "+rows.length+"개"+(rows.length>=500?" (최근 500개만 표시)":"");
     const mineN=rows.filter(r=>r.user===USER).length;
     $("alist").innerHTML=rows.length?'<div class="tbl"><table class="atable"><thead><tr><th class="ck">'+(mineN?'<input type="checkbox" id="ackall" title="내 채팅 모두 선택">':"")+'</th><th>사용자</th><th>제목</th><th>프로젝트</th><th>질문</th><th>토큰</th><th>비용</th><th>최근</th><th></th></tr></thead><tbody>'+
-      rows.map(r=>{const mine=r.user===USER;return '<tr data-u="'+esc(r.user)+'" data-id="'+r.id+'"><td class="ck">'+(mine?'<input type="checkbox" class="ack" value="'+r.id+'">':"")+"</td><td>"+esc(r.user)+"</td><td>"+esc(r.title)+"</td><td>"+(r.project?esc(r.project):'<span class="sub">-</span>')+'</td><td class="num">'+r.questions+(r.failed?' <span class="err">('+r.failed+" 실패)</span>":"")+'</td><td class="num">'+(r.tokens?r.tokens.toLocaleString():"-")+'</td><td class="num">'+(r.cost?fmtCost(r.cost):"-")+"</td><td>"+new Date((r.updated||0)*1000).toLocaleString("ko-KR")+'</td><td class="ck">'+(mine?'<button class="rowdel" data-del="'+r.id+'" title="이 채팅 삭제">🗑</button>':"")+"</td></tr>"}).join("")+"</tbody></table></div>"
+      rows.map(r=>{const mine=r.user===USER;return '<tr data-u="'+esc(r.user)+'" data-id="'+r.id+'"><td class="ck">'+(mine?'<input type="checkbox" class="ack" value="'+r.id+'">':"")+"</td><td>"+esc(r.user)+"</td><td>"+esc(r.title)+"</td><td>"+(r.project?esc(r.project):'<span class="sub">-</span>')+'</td><td class="num">'+r.questions+(r.failed?' <span class="err">('+r.failed+" 실패)</span>":"")+'</td><td class="num">'+(r.tokens?r.tokens.toLocaleString():"-")+'</td><td class="num">'+(r.cost?fmtCost(r.cost):"-")+"</td><td>"+new Date((r.updated||0)*1000).toLocaleString(LOCALE)+'</td><td class="ck">'+(mine?'<button class="rowdel" data-del="'+r.id+'" title="이 채팅 삭제">🗑</button>':"")+"</td></tr>"}).join("")+"</tbody></table></div>"
       :'<div class="empty" style="padding:20px 0">조건에 맞는 채팅이 없습니다.</div>';
     $("alist").querySelectorAll("tr[data-id]").forEach(tr=>tr.onclick=e=>{if(e.target.closest(".ck"))return;openAdminConv(tr.dataset.u,tr.dataset.id)});
     const sel=()=>[...$("alist").querySelectorAll(".ack:checked")].map(x=>x.value);
@@ -4114,7 +4177,7 @@ function resultView(t){
   RES[t.id]=bigger?{cols:pv.columns,rows:pv.rows||[],file,convId,name:a.title||t.question}
                   :{cols:disp.cols,rows:disp.rows,file:"",convId,name:a.title||t.question};
   const spec=chartSpec(disp.cols,disp.rows),v=spec?(CHART_VIEW[t.id]||"table"):"table";RES[t.id].spec=spec;
-  let h='<div class="md result"><div class="rhead"><h3>'+esc(a.title||"결과")+"</h3>"+
+  let h='<div class="md result"><div class="rhead"><h3'+(a.title?"":" data-ui")+'>'+esc(a.title||"결과")+"</h3>"+
         (spec?'<div class="vtabs" data-res="'+t.id+'">'+[["table","표",VI.table],["bar","막대",VI.bar],["line","선",VI.line]].map(([k,l,ic])=>'<button data-v="'+k+'" class="'+(v===k?"on":"")+'" title="'+l+'로 보기">'+ic+l+"</button>").join("")+"</div>":"")+"</div>";
   if(a.desc)h+="<p>"+inline(esc(a.desc))+"</p>";
   h+='<div class="rvtable"'+(v==="table"?"":" hidden")+">"+tableHTML(disp.cols,disp.rows)+'</div><div class="rvchart" id="ch-'+t.id+'"'+(v==="table"?" hidden":"")+">"+(v!=="table"?chartSVG(spec,v):"")+"</div>";
@@ -4193,7 +4256,7 @@ const DI={xlsx:'<svg width="16" height="16" viewBox="0 0 24 24"><rect x="3" y="3
 async function exportTurn(id,fmt){
   const x=TURNS[id],r=RES[id];if(!x)return;const t=x.t,a=pickAnswer(t.answer||"");
   if(fmt==="csv")return downloadResult(id);
-  const body={title:(r&&r.name)||a.title||t.question,question:t.question,answer:t.answer,columns:r?r.cols:[],rows:r?r.rows:[],
+  const body={lang:LANG,title:(r&&r.name)||a.title||t.question,question:t.question,answer:t.answer,columns:r?r.cols:[],rows:r?r.rows:[],
     sql:sqlsOf(t.steps||[]),chart_type:CHART_VIEW[id]==="line"?"line":"bar"};
   toast("파일을 만드는 중…");
   try{const res=await fetch("api/export/"+fmt,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
@@ -4211,11 +4274,11 @@ document.addEventListener("click",e=>{const b=e.target.closest("[data-dl]");if(!
 let admCtx={owner:USER,conv:null};  // 지금 보고 있는 대화의 주인과 ID
 function chatTime(ts){  // 항상 연월일과 시간: "2026년 12월 17일 오후 4:51"
   if(!ts)return "";const d=new Date(ts*1000);
-  return d.toLocaleDateString("ko-KR",{year:"numeric",month:"long",day:"numeric"})+" "+d.toLocaleTimeString("ko-KR",{hour:"numeric",minute:"2-digit"});
+  return d.toLocaleDateString(LOCALE,{year:"numeric",month:"long",day:"numeric"})+" "+d.toLocaleTimeString(LOCALE,{hour:"numeric",minute:"2-digit"});
 }
 function userBubble(t){
   const tm=chatTime(t.started_at);
-  return '<div class="u"><div class="ubox"><div class="ubub">'+esc(t.question)+"</div>"+(tm?'<div class="utime" title="'+esc(new Date(t.started_at*1000).toLocaleString("ko-KR"))+'">'+esc(tm)+"</div>":"")+"</div></div>";
+  return '<div class="u"><div class="ubox"><div class="ubub">'+esc(t.question)+"</div>"+(tm?'<div class="utime" title="'+esc(new Date(t.started_at*1000).toLocaleString(LOCALE))+'">'+esc(tm)+"</div>":"")+"</div></div>";
 }
 function footHTML(t){  // 사용량(시간 · 토큰 입력/출력 · LLM 호출) · 실행 정보 버튼 · 복사/다시 질문을 한 줄로
   const u=usageOf(t),parts=[];
@@ -4227,7 +4290,7 @@ function footHTML(t){  // 사용량(시간 · 토큰 입력/출력 · LLM 호출
     u.in||u.out?"입력 "+(+u.in).toLocaleString()+" · 출력 "+(+u.out).toLocaleString():"",u.cached?"캐시 "+(+u.cached).toLocaleString():"",
     u.models&&u.models.length?"모델 "+u.models.join(", "):"",t.trace_id?"모니터링 ID "+t.trace_id:""].filter(Boolean).join("\n");
   const at=chatTime(t.finished_at);
-  let h='<div class="adm" data-turn="'+t.id+'"><div class="bar">'+(at?'<span class="atime" title="답변 시각 '+esc(new Date(t.finished_at*1000).toLocaleString("ko-KR"))+'">'+esc(at)+"</span>":"")+'<span class="uinfo" title="'+esc(tip)+'">'+parts.join(" · ")+"</span>";
+  let h='<div class="adm" data-turn="'+t.id+'"><div class="bar">'+(at?'<span class="atime" title="답변 시각 '+esc(new Date(t.finished_at*1000).toLocaleString(LOCALE))+'">'+esc(at)+"</span>":"")+'<span class="uinfo" title="'+esc(tip)+'">'+parts.join(" · ")+"</span>";
 
   if(t.trace_id){
     h+='<span class="sep"></span>';
@@ -4293,7 +4356,7 @@ function fmtScore(v,hints){
   if(h.score_format==="integer")return Math.round(n).toLocaleString();
   return Number.isInteger(n)?String(n):n.toFixed(2);
 }
-const fmtTime=t=>{if(!t)return "-";const d=new Date(typeof t==="number"?t*1000:t);return isNaN(d)?esc(t):d.toLocaleString("ko-KR")};
+const fmtTime=t=>{if(!t)return "-";const d=new Date(typeof t==="number"?t*1000:t);return isNaN(d)?esc(t):d.toLocaleString(LOCALE)};
 const statusKo=s=>s==="SUCCESS"?'<span class="evb ok">✓ 성공</span>':s?'<span class="evb bad">'+esc(s==="ERROR"||s==="FAILED"?"✕ 실패":s)+"</span>":"";
 const labelKo=l=>!l?"":'<span class="evb '+(/^(PASS|CORRECT)$/i.test(l)?"ok":/^(FAIL|INCORRECT)$/i.test(l)?"bad":"")+'">'+esc(/^(PASS|CORRECT)$/i.test(l)?"통과":/^(FAIL|INCORRECT)$/i.test(l)?"실패":l)+"</span>";
 async function loadEvals(panel,base,turn){
@@ -4569,7 +4632,7 @@ async function send(){
   try{
     if(adminMode)return;
     if(!cur){const c=await api("api/conversations",{method:"POST",body:JSON.stringify({project_id:curProject})});cur={id:c.id,title:c.title,turns:[],project_id:curProject};admCtx={owner:USER,conv:c.id};}
-    const r=await api("api/conversations/"+cur.id+"/ask",{method:"POST",body:JSON.stringify({question:q})});
+    const r=await api("api/conversations/"+cur.id+"/ask",{method:"POST",body:JSON.stringify({question:q,lang:LANG})});
     $("q").value="";autosize();
     r.turn.steps=[];cur.turns.push(r.turn);cur.title=r.title;
     if(!$("thread"))renderThread();else{$("thread").insertAdjacentHTML("beforeend",turnHTML(r.turn));bindTurns()}
@@ -4640,6 +4703,7 @@ new ResizeObserver(placeCGrips).observe(document.querySelector("main"));
 applyW(false);
 
 renderWelcome();applyPrefs();loadConvs().catch(e=>toast(e.message));
+try{const r=JSON.parse(sessionStorage.getItem("resume")||"null");sessionStorage.removeItem("resume");if(r){if(r.conv)openConv(r.conv).catch(()=>{});$("q").value=r.q||"";autosize()}}catch(e){}
 api("api/knox/auto",{method:"POST",body:"{}"}).then(r=>{loadKnox();if(r.mode==="kerberos"){if(!(r.kerberos||{}).ok)toast("Kerberos 티켓이 필요합니다. 왼쪽 아래 '내 인증'에서 받으세요");return}if(r.ok&&r.method!=="existing")toast("로그인 계정("+USER+")으로 Knox 토큰을 발급했습니다");
   else if(!r.ok&&r.needs_password&&!(r.items||[]).length)toast("Knox 토큰이 필요합니다. 왼쪽 아래 '내 인증'에서 발급하세요")}).catch(()=>loadKnox());
 </script>
@@ -4715,7 +4779,7 @@ api("api/knox/auto",{method:"POST",body:"{}"}).then(r=>{loadKnox();if(r.mode==="
     const md = a.querySelector('.body > .md'), st = a.querySelector('.stepper');
     if (!md || !st || !a.querySelector('.adm .uinfo') || md.dataset.kpi) return;
     md.dataset.kpi = '1';
-    const looked = [...st.querySelectorAll('.schip')].some(c => !/온톨로지|상세/.test(c.innerText));
+    const looked = [...st.querySelectorAll('.schip')].some(c => !/온톨로지|상세|Ontology|Details/.test(c.textContent));
     const list = md.querySelector('.rvtable') ? fromTable(md) : fromText(md);
     if (looked) hilite(md);
     total(md, a);
@@ -4735,7 +4799,7 @@ api("api/knox/auto",{method:"POST",body:"{}"}).then(r=>{loadKnox();if(r.mode==="
     if (tb && tb.querySelectorAll('tbody tr').length === 1 && tb.querySelectorAll('td.num').length <= 3) tb.classList.add('kpi-hide');
   }
   const RANK = /^(순위|순번|번호|rank|ranking|no|rn|row_num)$/i;
-  const short = n => { const a = Math.abs(n), f = (v, d) => v.toLocaleString('ko-KR', { maximumFractionDigits: d }); return a >= 1e12 ? f(n / 1e12, 2) + '조' : a >= 1e8 ? f(n / 1e8, 2) + '억' : a >= 1e5 ? f(n / 1e4, 0) + '만' : f(n, 2); };
+  const short = n => { if (LANG === 'en') return n.toLocaleString('en-US', { notation: 'compact', maximumFractionDigits: 2 }); const a = Math.abs(n), f = (v, d) => v.toLocaleString(LOCALE, { maximumFractionDigits: d }); return a >= 1e12 ? f(n / 1e12, 2) + '조' : a >= 1e8 ? f(n / 1e8, 2) + '억' : a >= 1e5 ? f(n / 1e4, 0) + '만' : f(n, 2); };
   // 차트: 막대·점 위에 값을 작게 쓰고, 긴 축 숫자는 줄이고, 순위 같은 번호 계열은 그리지 않는다
   function chart(svg) {
     if (svg.dataset.lab) return;
@@ -4766,7 +4830,7 @@ api("api/knox/auto",{method:"POST",body:"{}"}).then(r=>{loadKnox();if(r.mode==="
       const col = heads.indexOf(s.name.textContent.trim());
       if (col < 0 || s.marks.length !== rows.length) return;
       const vals = rows.map(r => num(r.children[col].textContent)), room = Number(slots[0].getAttribute('width')) / (s.marks[0].tagName === 'path' ? left.length : 1);
-      const full = vals.map(v => v.toLocaleString('ko-KR', { maximumFractionDigits: 2 })), wide = a => Math.max(...a.map(t => t.length)) * 5.4 + 3;
+      const full = vals.map(v => v.toLocaleString(LOCALE, { maximumFractionDigits: 2 })), wide = a => Math.max(...a.map(t => t.length)) * 5.4 + 3;
       const text = wide(full) <= room ? full : vals.map(short);
       const size = wide(text) <= room ? 9.5 : Math.max(6.5, 9.5 * room / wide(text));
       if (size <= 6.5 && slots.length > 40) return;
