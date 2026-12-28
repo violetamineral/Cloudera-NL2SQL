@@ -3488,7 +3488,7 @@ table{font-size:13px}th{background:#ededfb;font-size:12px}.dark th{background:#2
     <div style="flex:1"></div>
     <div class="menuwrap"><button class="iconbtn" id="settings" title="표시 설정"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1Z"/></svg></button>
       <div class="menu" id="menu">
-        <div class="langrow" data-raw><span>언어 · Language</span><div class="langseg"><button type="button" data-lang="ko">한국어</button><button type="button" data-lang="en">English</button></div></div><hr>
+        <div class="langrow" data-raw><span>언어 · Language</span><div class="langseg"><button type="button" data-lang="auto" title="브라우저 언어를 따릅니다 · Follow the browser language">자동 · Auto</button><button type="button" data-lang="ko">한국어</button><button type="button" data-lang="en">English</button></div></div><hr>
         <label><input type="checkbox" id="optHistory"> 채팅 이력 표시</label>
         <label><input type="checkbox" id="optUser"> 로그인 사용자 표시</label>
         <hr><div class="range">채팅 기록 창 너비 <span id="sideVal"></span><input type="range" id="sideW" min="200" max="480" step="10"></div>
@@ -3512,9 +3512,10 @@ table{font-size:13px}th{background:#ededfb;font-size:12px}.dark th{background:#2
 <div class="modal" id="dlg"><div class="in dlg"><div class="hd"><span id="dtitle"></span></div><div class="bd" id="dbody"></div><div class="ft"><button class="btn" id="dcancel">취소</button><button class="btn primary" id="dok">저장</button></div></div></div>
 <div class="toast" id="toast"></div>
 <script>
-/* ---------- 언어: 브라우저 언어가 한국어면 한국어, 아니면 영어. 톱니바퀴 메뉴에서 바꾸면 이 브라우저에 기억 ---------- */
+/* ---------- 언어: 기본은 자동(브라우저 언어가 한국어면 한국어, 아니면 영어). 톱니바퀴 메뉴에서 한국어·영어로 고정하거나 자동으로 되돌린다 ---------- */
 const EN={{EN}};
-const LANG=(()=>{let v=null;try{v=localStorage.getItem("lang")}catch(e){}return v==="ko"||v==="en"?v:/^ko\b/i.test(navigator.language||"")?"ko":"en"})();
+const LANG_PICK=(()=>{let v=null;try{localStorage.removeItem("lang");v=localStorage.getItem("langPick")}catch(e){}return v==="ko"||v==="en"?v:"auto"})();
+const LANG=LANG_PICK!=="auto"?LANG_PICK:/^ko\b/i.test((navigator.languages||[])[0]||navigator.language||"")?"ko":"en";
 const LOCALE=LANG==="ko"?"ko-KR":"en-US";document.documentElement.lang=LANG;
 const EN_PAT=Object.entries(EN).filter(([k])=>k.includes("§")).sort((a,b)=>b[0].length-a[0].length).map(([k,v])=>[new RegExp("^"+k.split("§").map(x=>x.replace(/[.*+?^${}()|[\]\\]/g,"\\$&")).join("([\\s\\S]+?)")+"$"),v]);
 const HAN=/[가-힣]/;
@@ -3565,8 +3566,8 @@ function applyPrefs(){
 }
 $("optHistory").onchange=e=>{showHistory=e.target.checked;savePref("showHistory",showHistory);applyPrefs()};
 $("optUser").onchange=e=>{showUser=e.target.checked;savePref("showUser",showUser);applyPrefs()};
-document.querySelectorAll("[data-lang]").forEach(b=>{b.classList.toggle("on",b.dataset.lang===LANG);b.setAttribute("aria-pressed",b.dataset.lang===LANG);
-  b.onclick=()=>{if(b.dataset.lang===LANG)return;try{localStorage.setItem("lang",b.dataset.lang);sessionStorage.setItem("resume",JSON.stringify({conv:cur&&!adminMode?cur.id:null,q:$("q").value}))}catch(e){}location.reload()}});
+document.querySelectorAll("[data-lang]").forEach(b=>{b.classList.toggle("on",b.dataset.lang===LANG_PICK);b.setAttribute("aria-pressed",b.dataset.lang===LANG_PICK);
+  b.onclick=()=>{if(b.dataset.lang===LANG_PICK)return;try{b.dataset.lang==="auto"?localStorage.removeItem("langPick"):localStorage.setItem("langPick",b.dataset.lang);sessionStorage.setItem("resume",JSON.stringify({conv:cur&&!adminMode?cur.id:null,q:$("q").value}))}catch(e){}location.reload()}});
 $("settings").onclick=e=>{e.stopPropagation();$("menu").classList.toggle("show")};
 document.addEventListener("click",e=>{if(!e.target.closest(".menu"))$("menu").classList.remove("show")});
 document.querySelectorAll("[data-logout]").forEach(a=>{a.href=CFG.logoutUrl;a.onclick=e=>{if(!confirm("로그아웃할까요?"))e.preventDefault()}});
