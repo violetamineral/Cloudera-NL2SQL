@@ -4827,6 +4827,15 @@ api("api/knox/auto",{method:"POST",body:"{}"}).then(r=>{loadKnox();if(r.mode==="
       const names = rows.map(r => r.children[nm].textContent.trim());
       axis.forEach((t, i) => { const code = t.textContent.trim(); if (names[i] && /\d/.test(code) && !/\d/.test(names[i])) t.textContent = names[i].slice(0, 12) + (names.indexOf(names[i]) !== names.lastIndexOf(names[i]) ? ' ' + code : ''); });
     }
+    // 선 차트의 숫자 자리: 축 이름 쪽으로 내려가거나 다른 점·숫자와 겹치면 다음 자리로 옮긴다
+    const at = (m, a) => Number(m.getAttribute(a)), floor = at(slots[0], 'y') + at(slots[0], 'height') - 3, used = slots.map(() => []);
+    const spot = (i, m, below, size) => {
+      const up = at(m, 'cy') - 8, down = at(m, 'cy') + 14, dots = left.map(s => s.marks[i]).filter(d => d && d !== m).map(d => at(d, 'cy'));
+      const free = y => y <= floor && y - size >= 16 && !used[i].some(u => Math.abs(u - y) < size + 1) && !dots.some(c => c > y - size - 3 && c < y + 5);
+      const y = (below ? [down, up] : [up, down]).concat(up - size - 2, down + size + 2, up - 2 * size - 4).find(free);
+      used[i].push(y === undefined ? up : y);
+      return used[i][used[i].length - 1];
+    };
     left.forEach((s, k) => {
       const col = heads.indexOf(s.name.textContent.trim());
       if (col < 0 || s.marks.length !== rows.length) return;
@@ -4840,7 +4849,7 @@ api("api/knox/auto",{method:"POST",body:"{}"}).then(r=>{loadKnox();if(r.mode==="
         const b = m.getBBox(), t = document.createElementNS('http://www.w3.org/2000/svg', 'text'), bar = m.tagName === 'path';
         t.textContent = text[i]; t.setAttribute('class', 'cval'); t.setAttribute('text-anchor', 'middle'); t.setAttribute('font-size', size);
         t.setAttribute('x', bar && left.length > 1 ? b.x + b.width / 2 : mid(i));
-        t.setAttribute('y', !bar && k % 2 ? b.y + b.height + 10 : (vals[i] < 0 && bar ? b.y + b.height + 10 : b.y - 4));
+        t.setAttribute('y', bar ? (vals[i] < 0 ? b.y + b.height + 10 : b.y - 4) : spot(i, m, k % 2, size));
         svg.insertBefore(t, slots[0]);
       });
     });
