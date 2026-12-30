@@ -32,7 +32,7 @@ The English texts are in `i18n_en.tsv`.
 - **SQL from column descriptions**: reads Atlas descriptions of the tables and columns related to each question, even without tags, and uses them for column aliases.
 - **Only queried values**: numbers come only from queries run for this question. A number written without a query is checked again, and a queried total missing from the answer is added once.
 - **Steps**: shown as `🧭 Ontology › 🗄 Table ×3 › 📊 Data › ⟨/⟩ SQL › Details`. Click a step to open its result; the SQL chip shows the query behind the result.
-- **Results**: single values are shown as large cards, and queried values are highlighted in the text. Tables get a total row, except for columns that must not be added up (averages, ratios, unit prices); partial tables show "Total of N rows above". Switch between table, bar and line, and download Excel (with chart), Word, PowerPoint (editable chart) or CSV.
+- **Results**: single values are shown as large cards, and queried values are highlighted in the text. The last table row shows a total, average, min or max to match each column name, except where that would mislead (ratios, unit prices); partial tables show "N rows above". Averages are weighted by count when the table totals reveal the counts, otherwise they are marked "Simple average". Switch between table, bar and line, and download Excel (with chart), Word, PowerPoint (editable chart) or CSV.
 - **Admin settings**: visible only to the project's owner and admins. Manage the model, MCP, service addresses, ontology, Knox, Iceberg, business instructions and all chats. Most changes apply **without a restart**.
 
 ## Deploy as an AMP (git)

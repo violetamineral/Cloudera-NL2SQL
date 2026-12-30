@@ -44,6 +44,7 @@ import sys
 import threading
 import time
 import uuid
+from decimal import Decimal
 from contextlib import AsyncExitStack
 
 import requests
@@ -1474,7 +1475,7 @@ ONTO_GUIDE = """[온톨로지 사용 규칙]
 - 금액·건수 같은 숫자는 이번 질문에서 조회한 결과만 쓰세요. 앞 대화의 숫자를 다시 쓰거나 암산하지 마세요.
 - SQL의 출력 컬럼에는 항상 한글 별칭을 백틱으로 붙이세요. 이름은 ① 컬럼 설명(description)의 이름 부분(코드값·단위·부연 설명은 빼기), ② 설명이 없으면 업무 지시·비즈니스 용어·분류 태그의 한글 이름 순으로 정합니다. 예: o.org_nm AS `지점명`, SUM(t.cmsn) AS `수탁수수료 합계`. 집계는 이름 뒤에 합계·평균·건수처럼 붙이고, ORDER BY 에는 별칭 대신 원래 식을 쓰세요.
 - 질문이 여러 가지를 물으면(예: 총액과 가장 많은 곳, 적은 곳) 답변 첫 문장에서 각각의 이름과 값을 단위와 함께 모두 답하고, 필요할 때만 표를 덧붙이세요. 표만 보여 주고 끝내지 마세요. 금액은 소수점 아래 0을 빼고, 문장에서는 58,004원처럼 단위를 붙이세요. 표 안의 값에는 원·건·명 같은 단위를 붙이지 말고 숫자만 쓰세요.
-- 총액과 항목별 값을 함께 물으면 표의 값을 직접 더하지 말고, 항목별 GROUP BY 쿼리에 SUM(SUM(값)) OVER () AS `전체 합계` 를 넣어 총액도 조회하세요. 전체 합계 열은 답변 표에서 빼세요.
+- 총액과 항목별 값을 함께 물으면 표의 값을 직접 더하지 말고, 항목별 GROUP BY 쿼리에 SUM(SUM(값)) OVER () AS `전체 합계` 를 넣어 총액도 조회하세요. 전체 합계 열은 답변 표에서 빼세요. 이때 상위 N곳만 뽑으면, OVER () 는 LIMIT 보다 먼저 계산되어 모든 항목의 합이 됩니다. N곳의 합이 필요하면 LIMIT 까지 넣은 쿼리를 서브쿼리로 감싼 뒤 바깥에서 SUM(...) OVER () 를 쓰고, 문장에는 '상위 N곳 합계'인지 '전체 합계'인지 정확히 구분해 쓰세요.
 - Impala에는 KEEP (DENSE_RANK ...) 문법이 없습니다. 가장 많은 곳과 적은 곳은 GROUP BY 결과를 정렬해 찾으세요."""
 INTERNAL_TOOLS = {"atlas_build_context"}           # LLM에게는 주지 않는 도구
 EXPLORE_TOOLS = {"impala_list_databases", "impala_list_tables"}  # 온톨로지에 테이블이 있으면 숨김
@@ -1646,6 +1647,28 @@ def _header_note(sql: str, result: dict) -> str:
             "이 이유로 다시 조회하지는 마세요.")
 
 
+def _limit_note(sql: str, result: dict) -> str:
+    """OVER () 총합은 LIMIT 보다 먼저 계산된다. 잘린 행의 합과 다르면 두 값을 구분해 알려 준다."""
+    p = (result.get("previews") or [{}])[0]
+    rows, cols = p.get("rows") or [], p.get("columns") or []
+    m = re.search(r"\blimit\s+(\d+)\s*;?\s*$", sql or "", re.I)
+    if not m or len(rows) < 2 or len(rows) != int(m.group(1)) or not re.search(r"\bover\s*\(\s*\)", sql, re.I):
+        return ""
+    nums = {}
+    for c in cols:
+        v = [str(r.get(c)).replace(",", "").strip() for r in rows]
+        if all(re.fullmatch(r"-?\d+(?:\.\d+)?", x) for x in v):
+            nums[c] = [Decimal(x) for x in v]
+    out = []
+    for c, v in nums.items():
+        if len(set(v)) > 1 or not re.search(r"전체|총|합계|total|sum", c, re.I):
+            continue
+        parts = {k: sum(x) for k, x in nums.items() if k != c and len(set(x)) > 1 and not re.search(r"평균|비율|비중|율$|순위|번호|코드|avg|average|rate|ratio|rank", k, re.I)}
+        if parts and v[0] not in parts.values():
+            out.append(f"`{c}` {v[0]:,} 은 LIMIT 으로 자르기 전 모든 항목의 합입니다. 조회된 {len(rows)}행만의 합은 " + ", ".join(f"`{k}` {x:,}" for k, x in list(parts.items())[:4]) + " 입니다.")
+    return "\n\n[합계 구분] " + " ".join(out) + f" 답변에서 '상위 {len(rows)}개의 합계'와 '전체 합계'를 섞지 말고, 질문이 물은 쪽을 맞는 이름으로 쓰세요. 이 지시는 답변에서 언급하지 마세요." if out else ""
+
+
 def _needs_query(answer: str, used: set, tools: list) -> bool:
     """이번 질문에서 데이터 조회가 한 번도 성공하지 않았는데 답변에 값이 있으면 True."""
     looked = {t for t in used if t not in META_TOOLS and not t.startswith("atlas_")}
@@ -1751,7 +1774,7 @@ async def run_agent(trace_id, messages, servers, knox_token, knox_warn, ctxinfo=
                 emit({"kind": "tool", "name": real, "agent": srv_name, "sql": _short(sql, 4000), "result": result,
                       "files": [], "failed": failed or bool(result.get("error"))})
                 messages.append({"role": "tool", "tool_call_id": tc.get("id") or fq, "name": fq,
-                                 "content": scrub(text)[:max_chars] + ("" if failed or english else _header_note(sql, result))})
+                                 "content": scrub(text)[:max_chars] + ("" if failed or english else _header_note(sql, result)) + ("" if failed else _limit_note(sql, result))})
 
 
 def _run_thread(trace_id, messages, servers, knox_token, knox_warn, ctxinfo=None):
@@ -3337,7 +3360,7 @@ pre.raw{white-space:pre-wrap;font-size:12px;margin:6px 0;max-height:200px;overfl
 .adm .atime{color:var(--muted);white-space:nowrap}
 .tbl th{position:sticky;top:0;z-index:1}
 .tbl tbody tr:nth-child(even) td{background:rgba(13,1,66,.025)}.dark .tbl tbody tr:nth-child(even) td{background:rgba(255,255,255,.03)}
-.tbl tr.sum td{font-weight:700;background:var(--bluesoft)!important;border-top:2px solid var(--line)}
+.tbl tr.sum .agk{margin-right:8px;font-weight:500;font-size:.86em;color:var(--muted)}.tbl tr.sum td{font-weight:700;background:var(--bluesoft)!important;border-top:2px solid var(--line)}
 details.sqlfold{margin:10px 0 4px}details.sqlfold>summary{cursor:pointer;list-style:none;display:inline-flex;align-items:center;gap:4px;font-size:13px;color:var(--muted);padding:3px 0}
 details.sqlfold>summary::-webkit-details-marker{display:none}details.sqlfold>summary:before{content:"▸";font-size:10px}details.sqlfold[open]>summary:before{content:"▾"}
 details.sqlfold>summary:hover{color:var(--fg)}details.sqlfold pre{margin-top:6px}
@@ -4758,8 +4781,16 @@ api("api/knox/auto",{method:"POST",body:"{}"}).then(r=>{loadKnox();if(r.mode==="
       if (out.length) n.replaceWith(...out, s.slice(at));
     }
   }
-  // 결과 표에 합계 줄을 붙인다. 더하면 뜻이 틀어지는 열(평균, 비율, 단가, 순위, 번호, 날짜 등)은 비워 둔다
-  const NO_SUM = /평균|비중|비율|[율률]$|[율률]\s*\(|단가|가격|[시고저종]가$|현재가|기준가|금리|지수|점수|등급|나이|연령|순위|순번|번호|코드|최고|최저|최대|최소|최근|누적|전체|총계|총합|중앙값|편차|%|일자|날짜|일시|시각|시간|연도|년도|분기|(?<!\d)[년월일]$|^(no|id|rn|rank|year|month|day)$|_(no|id|cd|dt|ym|yn)$|avg|rate|ratio|pct|percent|price|min|max/i;
+  // 결과 표에 마지막 줄을 붙인다. 아래 이름의 열은 더하면 뜻이 틀어지므로 합계를 넣지 않는다
+  const NO_SUM = /평균|비중|비율|[율률]$|[율률]\s*\(|단가|가격|[시고저종]가$|현재가|기준가|금리|지수|점수|등급|나이|연령|순위|순번|번호|코드|최고|최저|최대|최소|최근|누적|전체|총계|총합|중앙값|편차|median|%|일자|날짜|일시|시각|시간|연도|년도|분기|(?<!\d)[년월일]$|^(no|id|rn|rank|year|month|day)$|_(no|id|cd|dt|ym|yn)$|avg|rate|ratio|pct|percent|price|min|max/i;
+  // 열 이름으로 마지막 줄에 넣을 값을 정한다: 평균 열은 평균, 최소·최대 열은 최소·최대, 나머지는 합계
+  const NO_AGG = /순위|순번|번호|코드|등급|대비|차이|초과|미만|증감|편차|일자|날짜|일시|시각|연도|년도|[년월일]$|rank|_(no|id|cd|dt|ym|yn)$/i;
+  function aggKind(h) {
+    const lo = /최소|최저|minimum|(^|[^a-z])min([^a-z]|$)/i, hi = /최대|최고|maximum|(^|[^a-z])max([^a-z]|$)/i;
+    const avg = /평균|average|(^|[^a-z])(avg|mean|per)([^a-z]|$)|(인|명|건|고객|계좌|지점|직원|일|월|주|회|개)당(?![가-힣]*자)/i;
+    const k = /^\s*(최소|최저|min)/i.test(h) ? 'min' : /^\s*(최대|최고|max)/i.test(h) ? 'max' : avg.test(h) ? 'avg' : lo.test(h) ? 'min' : hi.test(h) ? 'max' : 'sum';
+    return k !== 'sum' && NO_AGG.test(h) ? '' : k;
+  }
   function total(md, a) {
     const t = md.querySelector('.rvtable table'), rows = t ? [...t.querySelectorAll('tbody tr')] : [];
     if (rows.length < 2 || t.querySelector('tr.sum')) return;
@@ -4767,20 +4798,49 @@ api("api/knox/auto",{method:"POST",body:"{}"}).then(r=>{loadKnox();if(r.mode==="
     const id = ((md.querySelector('.rvchart') || {}).id || '').slice(3), res = typeof RES !== 'undefined' ? RES[id] : null;
     const turn = typeof cur !== 'undefined' && cur ? (cur.turns || []).find(x => String(x.id) === id) : null, sql = turn ? (turn.steps || []).map(s => s.sql || '').join('\n') : '';
     const dated = heads.some((_, i) => /^(\d{4}([-./]\d{1,2}){1,2}( .*)?|\d{4}년.*|\d{1,2}월|(19|20)\d{4}(\d{2})?)$/.test(cell(rows[0], i)));
-    const sums = heads.map((h, i) => {
-      if (!i || NO_SUM.test(h) || (dated && /잔고|잔액|보유|평가|재고/.test(h)) || (/count\s*\(\s*distinct/i.test(sql) && /수$|수\s*\(/.test(h))) return null;
-      const got = rows.map(r => cell(r, i)).filter(v => v && v !== '-' && !/^(null|none)$/i.test(v)).map(v => v.match(/^(-?[\d,]*\d(?:\.\d+)?)\s*(원|건|명|개|주|좌|회)?$/));
+    const nums = i => {      // 열의 값: 숫자만 있고 단위가 같을 때만
+      const got = rows.map(r => cell(r, i)).filter(v => v && v !== '-' && !/^(null|none)$/i.test(v)).map(v => v.match(/^(-?[\d,]*\d(?:\.\d+)?)\s*(원|건|명|개|주|좌|회|%)?$/));
       if (!got.length || got.some(m => !m) || new Set(got.map(m => m[2] || '')).size > 1) return null;
       const n = got.map(m => m[1].replace(/,/g, '')), d = Math.max(...n.map(x => (x.split('.')[1] || '').length));
-      if (n.some(x => /^-?0\d/.test(x))) return null;
-      const s = n.reduce((x, y) => x + BigInt(y.replace('.', '') + '0'.repeat(d - (y.split('.')[1] || '').length)), 0n), neg = s < 0n, u = String(neg ? -s : s).padStart(d + 1, '0');
-      return (neg ? '-' : '') + u.slice(0, u.length - d).replace(/\B(?=(\d{3})+$)/g, ',') + (d ? '.' + u.slice(-d) : '') + (got[0][2] || '');
+      return n.some(x => /^-?0\d/.test(x)) ? null : { n, d, unit: got[0][2] || '' };
+    };
+    const comma = x => { const [a, b] = x.split('.'); return a.replace(/\B(?=(\d{3})+$)/g, ',') + (b ? '.' + b : ''); };
+    const kinds = heads.map((h, i) => i ? aggKind(h) : ''), cells = heads.map((h, i) => {
+      if (kinds[i] !== 'sum' || NO_SUM.test(h) || (dated && /잔고|잔액|보유|평가|재고/.test(h)) || (/count\s*\(\s*distinct/i.test(sql) && /수$|수\s*\(/.test(h))) return null;
+      const c = nums(i); if (!c || c.unit === '%') return null;
+      const { n, d } = c, s = n.reduce((x, y) => x + BigInt(y.replace('.', '') + '0'.repeat(d - (y.split('.')[1] || '').length)), 0n), neg = s < 0n, u = String(neg ? -s : s).padStart(d + 1, '0');
+      return { k: '합계', v: (neg ? '-' : '') + comma(u.slice(0, u.length - d) + (d ? '.' + u.slice(-d) : '')) + c.unit, c, total: Number(s) / 10 ** d };
     });
-    if (!sums.some(Boolean)) return;
-    const q = a.previousElementSibling ? a.previousElementSibling.textContent : '', part = (res && res.rows && res.rows.length > rows.length) || /상위|하위|top\s*\d|\d+\s*(개|명|곳|위|건)/i.test(q);
+    const summed = cells.filter(x => x && x.c.n.length === rows.length);
+    heads.forEach((h, i) => {
+      const kind = kinds[i], c = kind && kind !== 'sum' ? nums(i) : null; if (!c) return;
+      const v = c.n.map(Number);
+      if (kind !== 'avg') { const m = kind === 'min' ? Math.min(...v) : Math.max(...v); cells[i] = { k: kind === 'min' ? '최소' : '최대', v: comma(c.n[v.indexOf(m)]) + c.unit }; return; }
+      // 같은 표에 합계 열이 있고 '합계 ÷ 평균'이 행마다 정수(건수)이면, 건수를 반영한 평균을 낸다. 평균끼리 그냥 평균하면 값이 틀어진다
+      let mean = null;
+      for (const s of v.length === rows.length && c.unit !== '%' ? summed : []) {
+        const cnt = s.c.n.map((x, r) => { const q = Number(x) / v[r], k = Math.round(q), tol = (k * 10 ** -c.d + 10 ** -s.c.d) / Math.abs(v[r]); return k >= 1 && tol < .02 && Math.abs(q - k) <= tol + 1e-9 ? k : 0; });
+        if (cnt.every(Boolean)) { mean = s.total / cnt.reduce((a, b) => a + b, 0); break; }
+      }
+      const m = mean === null ? v.reduce((a, b) => a + b, 0) / v.length : mean;
+      cells[i] = { k: mean === null ? '단순 평균' : '평균', v: comma(m.toFixed(c.d || (Math.abs(m) < 100 && m % 1 ? 1 : 0))) + c.unit,
+        tip: mean === null ? '표에 보이는 값들을 그냥 평균한 값입니다. 행마다의 건수는 반영하지 않았습니다.' : '합계를 전체 건수(고객 수 등)로 나눈 평균입니다. 표에 보이는 평균들을 그냥 평균한 값과 다를 수 있습니다.' };
+    });
+    if (!cells.some(Boolean)) return;
+    const q = a.previousElementSibling ? a.previousElementSibling.textContent : '', cut = [...sql.matchAll(/\blimit\s+(\d+)/gi)].some(m => +m[1] === rows.length);
+    const part = cut || (res && res.rows && res.rows.length > rows.length) || /상위|하위|top\s*\d|\d+\s*(개|명|곳|위|건)/i.test(q), only = cells.every(x => !x || x.k === '합계');
     const tr = document.createElement('tr'); tr.className = 'sum';
-    heads.forEach((_, i) => { const td = document.createElement('td'); td.textContent = i ? sums[i] || '' : part ? '위 ' + rows.length + '행 합계' : '전체 합계'; if (i && sums[i]) td.className = rows[0].children[i].className; tr.append(td); });
-    if (part) tr.title = '전체가 아니라 이 표에 보이는 ' + rows.length + '행만 더한 값입니다.';
+    heads.forEach((_, i) => {
+      const td = document.createElement('td'), x = cells[i];
+      if (!i) td.textContent = part ? '위 ' + rows.length + '행' + (only ? ' 합계' : '') : only ? '전체 합계' : '전체';
+      else if (x) {
+        td.className = rows[0].children[i].className;
+        if (!only) { const k = document.createElement('span'); k.className = 'agk'; k.textContent = x.k; td.append(k); }
+        td.append(x.v); if (x.tip) td.title = x.tip;
+      }
+      tr.append(td);
+    });
+    if (part) tr.title = '전체가 아니라 이 표에 보이는 ' + rows.length + '행만 계산한 값입니다.';
     t.querySelector('tbody').append(tr);
   }
   function mark(a) {

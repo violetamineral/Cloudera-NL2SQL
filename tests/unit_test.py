@@ -20,4 +20,8 @@ assert sp and sp["label"] == "시각" and [s["name"] for s in sp["series"]] == [
 d = {"title": "t", "question": "q", "answer": "## h\n- a", "columns": cols, "rows": rows, "sql": ["SELECT 1"]}
 for f in ("xlsx", "docx", "pptx"):
     assert len(app.EXPORTERS[f][0](d)) > 1000, f
+# 5) OVER () 총합은 LIMIT 전에 계산되므로, 잘린 행의 합과 다르면 알려 준다
+q = "SELECT a, SUM(b) OVER () AS `전체 합계` FROM t ORDER BY b DESC LIMIT 2"
+res = lambda t: {"previews": [{"columns": ["지점", "금액 합계", "전체 합계"], "rows": [{"지점": "가", "금액 합계": "30", "전체 합계": t}, {"지점": "나", "금액 합계": "20", "전체 합계": t}]}]}  # noqa: E731
+assert "50" in app._limit_note(q, res("90")) and not app._limit_note(q, res("50")) and not app._limit_note(q.replace(" LIMIT 2", ""), res("90"))
 print("OK - 단위 테스트 통과")

@@ -459,7 +459,7 @@ LLM 호출 §회	LLM calls: {0}
 서버 연결이 불안정합니다. 다시 연결 중…	Connection is unstable. Reconnecting…
 위 §행 합계	Total of {0} rows above
 전체 합계	Total
-전체가 아니라 이 표에 보이는 §행만 더한 값입니다.	Sum of only the {0} rows shown here, not of all data.
+전체가 아니라 이 표에 보이는 §행만 계산한 값입니다.	Calculated from only the {0} rows shown here, not from all data.
 ⚠ 확인 필요:	⚠ Please check:
 — 이번 질문에서는 데이터를 조회하지 않았습니다. 앞 대화를 보고 쓴 값이거나 추정일 수 있습니다.	— no data was queried for this question. The value may come from earlier chat or be a guess.
 실행을 중지했습니다.	Stopped.
@@ -545,3 +545,11 @@ LLM에 넣은 내용 보기	Show what was sent to the LLM
 엑셀 · 워드 · 파워포인트로 내려받기	Download as Excel, Word or PowerPoint
 이 질문을 실행한 Knox 사용자	Knox user this question ran as
 LLM 호출 §회 도구 실행 §회 입력 § · 출력 § 모델 § 모니터링 ID §	LLM calls {0}, tool runs {1}, in {2} · out {3}, model {4}, monitoring ID {5}
+위 §행	{0} rows above
+합계	Total
+평균	Average
+단순 평균	Simple average
+최소	Min
+최대	Max
+표에 보이는 값들을 그냥 평균한 값입니다. 행마다의 건수는 반영하지 않았습니다.	Plain average of the values shown. It does not weight rows by their counts.
+합계를 전체 건수(고객 수 등)로 나눈 평균입니다. 표에 보이는 평균들을 그냥 평균한 값과 다를 수 있습니다.	Total divided by the overall count (customers, etc.). It can differ from a plain average of the averages shown.
