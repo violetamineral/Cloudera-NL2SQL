@@ -4251,14 +4251,14 @@ function chartSVG(sp,type){
   const hits=sp.labels.map((l,i)=>'<rect class="chit" data-i="'+i+'" x="'+(L+bw*i)+'" y="'+T+'" width="'+bw+'" height="'+ph+'"/>').join("");
   const legend=k>1?'<g>'+sp.series.map((s,j)=>'<rect class="cs'+(j+1)+'" x="'+(L+j*170)+'" y="6" width="12" height="12" rx="3"/><text class="clg" x="'+(L+j*170+18)+'" y="16" data-name="'+esc(s.name)+'">'+esc(s.name)+(second[j]?(LANG==="en"?" (right axis)":" (오른쪽 축)"):"")+"</text>").join("")+"</g>"
     :'<text class="clg" x="'+L+'" y="'+(T-4)+'">'+esc(sp.series[0].name)+"</text>";
-  return '<div class="cwrap" data-spec="'+esc(JSON.stringify({labels:sp.labels,series:sp.series.map(s=>({name:s.name,unit:s.unit,values:s.values}))}))+'"><svg viewBox="0 0 '+W+" "+H+'" role="img" aria-label="'+esc(sp.series.map(s=>s.name).join(", "))+" 차트\">"+legend+g+m+base+'<line class="cx" y1="'+T+'" y2="'+(T+ph)+'" x1="-9" x2="-9"/>'+hits+'</svg><div class="ctip" hidden></div></div>';
+  return '<div class="cwrap" data-spec="'+esc(JSON.stringify({labels:sp.labels,series:sp.series.map(s=>({name:s.name,unit:s.unit,values:s.values}))}))+'"><svg viewBox="0 0 '+W+" "+H+'" role="img" aria-label="'+esc(sp.series.map(s=>s.name).join(", "))+" 차트\">"+legend+g+m+base+'<line class="cx" y1="'+T+'" y2="'+(T+ph)+'" x1="-999" x2="-999"/>'+hits+'</svg><div class="ctip" hidden></div></div>';
 }
 document.addEventListener("click",e=>{const b=e.target.closest(".vtabs [data-v]");if(!b)return;const id=b.closest(".vtabs").dataset.res,v=b.dataset.v,r=RES[id];CHART_VIEW[id]=v;
   b.parentNode.querySelectorAll("button").forEach(x=>x.classList.toggle("on",x===b));const box=b.closest(".result");
   box.querySelector(".rvtable").hidden=v!=="table";const ch=box.querySelector(".rvchart");ch.hidden=v==="table";if(v!=="table"&&r&&r.spec)ch.innerHTML=chartSVG(r.spec,v)});
 document.addEventListener("mousemove",e=>{const h=e.target.closest&&e.target.closest(".chit");const w=e.target.closest&&e.target.closest(".cwrap");
   document.querySelectorAll(".cwrap .ctip").forEach(t=>{if(!w||t.parentNode!==w)t.hidden=true});if(!w)return;const tip=w.querySelector(".ctip"),cx=w.querySelector(".cx");
-  if(!h){tip.hidden=true;cx.setAttribute("x1",-9);cx.setAttribute("x2",-9);return}
+  if(!h){tip.hidden=true;cx.setAttribute("x1",-999);cx.setAttribute("x2",-999);return}
   const sp=JSON.parse(w.dataset.spec),i=+h.dataset.i,mx=+h.getAttribute("x")+ +h.getAttribute("width")/2;cx.setAttribute("x1",mx);cx.setAttribute("x2",mx);
   tip.innerHTML="<b>"+esc(sp.labels[i])+"</b>"+sp.series.map((s,j)=>'<div><i class="cs'+(j+1)+'"></i>'+esc(s.name)+" <b>"+fmtV(s.values[i])+esc(s.unit||"")+"</b></div>").join("");
   const r=w.getBoundingClientRect();tip.hidden=false;tip.style.left=Math.min(e.clientX-r.left+14,r.width-tip.offsetWidth-4)+"px";tip.style.top=Math.max(0,e.clientY-r.top-tip.offsetHeight-10)+"px"});
@@ -4873,20 +4873,35 @@ api("api/knox/auto",{method:"POST",body:"{}"}).then(r=>{loadKnox();if(r.mode==="
     if (svg.dataset.lab) return;
     svg.dataset.lab = '1';
     const num = t => { const m = String(t).replace(/[,\s₩$]/g, '').match(/^([-+]?\d+(?:\.\d+)?)(조|억|만|천)?[^\d]*$/); return m ? Number(m[1]) * ({ 조: 1e12, 억: 1e8, 만: 1e4, 천: 1e3 }[m[2]] || 1) : NaN; };
-    svg.querySelectorAll('text.cax[text-anchor=end]').forEach(t => { const v = num(t.textContent); if (t.textContent.length > 7 && isFinite(v)) t.textContent = short(v); });
+    // 왼쪽·오른쪽 축: 긴 숫자가 하나라도 있으면 그 축을 모두 줄여 쓰고, 그래도 넘치면 그림 폭을 넓힌다
+    const tick = v => LANG !== 'en' && Math.abs(v) >= 1e4 && Math.abs(v) < 1e8 ? (v / 1e4).toLocaleString(LOCALE, { maximumFractionDigits: 2 }) + '만' : short(v);
+    let x0 = 0, x1 = 760;
+    ['end', 'start'].forEach(side => {
+      const ts = [...svg.querySelectorAll('text.cax[text-anchor=' + side + ']:not([transform])')];
+      if (ts.some(t => t.textContent.length > 7)) ts.forEach(t => { const v = num(t.textContent); if (isFinite(v)) t.textContent = tick(v) + (/%$/.test(t.textContent) ? '%' : ''); });
+      ts.forEach(t => { const x = Number(t.getAttribute('x')), w = t.getComputedTextLength() + 2; if (side === 'end') x0 = Math.min(x0, x - w); else x1 = Math.max(x1, x + w); });
+    });
+    if (x0 < 0 || x1 > 760) svg.setAttribute('viewBox', Math.floor(x0) + ' 0 ' + Math.ceil(x1 - Math.floor(x0)) + ' 300');
     const table = svg.closest('.md') && svg.closest('.md').querySelector('.rvtable table'), slots = [...svg.querySelectorAll('.chit')];
     if (!table || !slots.length) return;
     const heads = [...table.querySelectorAll('thead th')].map(x => x.textContent.trim()), rows = [...table.querySelectorAll('tbody tr:not(.sum)')];
     const nameOf = t => (t.dataset.name || t.textContent).trim(), spec = JSON.parse(svg.closest('.cwrap').dataset.spec);
     const one = [...svg.querySelectorAll('text')].find(t => heads.includes(t.textContent.trim()));
-    const series = [1, 2, 3].map(n => { const box = svg.querySelector('rect.cs' + n); return { n, box, name: box ? box.nextElementSibling : n === 1 ? one : null, marks: [...svg.querySelectorAll('path.cs' + n + ',circle.cs' + n)] }; }).filter(s => s.marks.length && s.name);
+    const series = [1, 2, 3].map(n => { const box = svg.querySelector('rect.cs' + n + '[rx]'); return { n, box, name: box ? box.nextElementSibling : n === 1 ? one : null, marks: [...svg.querySelectorAll('path.cs' + n + ',circle.cs' + n + ',rect.cs' + n + ':not([rx])')] }; }).filter(s => s.marks.length && s.name);
     const drop = series.length > 1 ? series.filter(s => RANK.test(nameOf(s.name))) : [];
     if (drop.length === series.length) drop.pop();
     drop.forEach(s => { s.marks.forEach(m => m.remove()); svg.querySelectorAll('polyline.cl' + s.n).forEach(m => m.remove()); if (s.box) s.box.remove(); s.name.remove(); });
     const left = series.filter(s => !drop.includes(s)), mid = i => Number(slots[i].getAttribute('x')) + Number(slots[i].getAttribute('width')) / 2;
     if (drop.length && left.length === 1) {
-      left[0].marks.forEach((m, i) => { if (m.tagName === 'path' && slots[i]) { const b = m.getBBox(); m.setAttribute('transform', 'translate(' + (mid(i) - b.x - b.width / 2) + ',0)'); } });
+      left[0].marks.forEach((m, i) => { if (m.tagName !== 'circle' && slots[i]) { const b = m.getBBox(); m.setAttribute('transform', 'translate(' + (mid(i) - b.x - b.width / 2) + ',0)'); } });
       if (left[0].box) { left[0].box.setAttribute('x', 56); left[0].name.setAttribute('x', 74); }
+    }
+    // 범례: 이름 길이에 맞춰 자리를 잡는다
+    const keys = left.filter(s => s.box), wide = () => keys.reduce((n, s) => n + s.name.getComputedTextLength() + 42, -24);
+    if (keys.length > 1) {
+      if (wide() > 690) { const z = Math.max(8, Math.floor(120 * 690 / wide()) / 10); keys.forEach(s => { s.name.style.fontSize = z + 'px'; }); }
+      let x = 56;
+      keys.forEach(s => { s.box.setAttribute('x', x); s.name.setAttribute('x', x + 18); x += s.name.getComputedTextLength() + 42; });
     }
     if (rows.length !== slots.length) return;
     // 축에 고객번호 같은 번호가 오면 이름으로 바꾸고, 같은 이름이 또 있을 때만 번호를 붙인다
@@ -4907,17 +4922,17 @@ api("api/knox/auto",{method:"POST",body:"{}"}).then(r=>{loadKnox();if(r.mode==="
     left.forEach((s, k) => {
       const col = heads.indexOf(nameOf(s.name)), src = spec.series.find(x => x.name.trim() === nameOf(s.name)), unit = src && src.unit === '%' ? '%' : '';
       if (col < 0 || s.marks.length !== rows.length) return;
-      const vals = unit && src.values.length === rows.length ? src.values : rows.map(r => num(r.children[col].textContent)), room = Number(slots[0].getAttribute('width')) / (s.marks[0].tagName === 'path' ? left.length : 1);
+      const vals = unit && src.values.length === rows.length ? src.values : rows.map(r => num(r.children[col].textContent)), room = Number(slots[0].getAttribute('width')) / (s.marks[0].tagName !== 'circle' ? left.length : 1);
       const full = vals.map(v => v.toLocaleString(LOCALE, Math.abs(v) < 1 ? { maximumSignificantDigits: 2 } : { maximumFractionDigits: 2 }) + unit), wide = a => Math.max(...a.map(t => [...t].reduce((n, c) => n + (/[가-힣%]/.test(c) ? 1.8 : 1), 0))) * 5.6 + 3;
       const text = wide(full) <= room ? full : vals.map(v => short(v) + unit);
       const size = wide(text) <= room ? 9.5 : Math.max(6.5, 9.5 * room / wide(text));
-      if (size <= 6.5 && (slots.length > 40 || (left.length > 1 && s.marks[0].tagName === 'path'))) return;
+      if (size <= 6.5 && (slots.length > 40 || (left.length > 1 && s.marks[0].tagName !== 'circle'))) return;
       s.marks.forEach((m, i) => {
         if (!isFinite(vals[i])) return;
-        const b = m.getBBox(), t = document.createElementNS('http://www.w3.org/2000/svg', 'text'), bar = m.tagName === 'path';
+        const b = m.getBBox(), t = document.createElementNS('http://www.w3.org/2000/svg', 'text'), bar = m.tagName !== 'circle';
         t.textContent = text[i]; t.setAttribute('class', 'cval'); t.setAttribute('text-anchor', 'middle'); t.setAttribute('font-size', size);
         t.setAttribute('x', bar && left.length > 1 ? b.x + b.width / 2 : mid(i));
-        t.setAttribute('y', bar ? (vals[i] < 0 ? b.y + b.height + 10 : b.y - 4) : spot(i, m, k % 2, size));
+        t.setAttribute('y', bar ? (vals[i] < 0 && b.y + b.height + 10 <= floor + 3 ? b.y + b.height + 10 : b.y - 4) : spot(i, m, k % 2, size));
         svg.insertBefore(t, slots[0]);
       });
     });
