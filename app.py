@@ -4177,7 +4177,7 @@ function resultView(t){
   const bigger=pv&&(pv.row_count||0)>disp.rows.length;
   RES[t.id]=bigger?{cols:pv.columns,rows:pv.rows||[],file,convId,name:a.title||t.question}
                   :{cols:disp.cols,rows:disp.rows,file:"",convId,name:a.title||t.question};
-  const spec=chartSpec(disp.cols,disp.rows),v=spec?(CHART_VIEW[t.id]||"table"):"table";RES[t.id].spec=spec;
+  const spec=chartSpec(disp.cols,disp.rows,sql),v=spec?(CHART_VIEW[t.id]||"table"):"table";RES[t.id].spec=spec;
   let h='<div class="md result"><div class="rhead"><h3'+(a.title?"":" data-ui")+'>'+esc(a.title||"결과")+"</h3>"+
         (spec?'<div class="vtabs" data-res="'+t.id+'">'+[["table","표",VI.table],["bar","막대",VI.bar],["line","선",VI.line]].map(([k,l,ic])=>'<button data-v="'+k+'" class="'+(v===k?"on":"")+'" title="'+l+'로 보기">'+ic+l+"</button>").join("")+"</div>":"")+"</div>";
   if(a.desc)h+="<p>"+inline(esc(a.desc))+"</p>";
@@ -4191,35 +4191,42 @@ const VI={table:'<svg width="14" height="14" viewBox="0 0 24 24" fill="none" str
   line:'<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 17l5-6 4 3 7-8M3 21h18"/></svg>'};
 const NUMISH=/^\s*(-?[\d,]*\.?\d+)\s*([^\d\s]{0,3})\s*$/;
 const numOf=v=>{const m=NUMISH.exec(String(v??""));return m&&/\d/.test(m[1])?parseFloat(m[1].replace(/,/g,"")):null};
-function chartSpec(cols,rows){
+const RANKCOL=/^(순위|순번|번호|rank|ranking|no|rn|row_num)$/i,RATIO=/(율|률|비중|비율|_rate|_ratio|\brate|\bratio)$/i;
+function chartSpec(cols,rows,sql){  // 0~1 로 저장된 비율은 %로 바꿉니다. SQL 이 이미 100을 곱했으면 그대로 둡니다
   if(!cols||!rows||rows.length<2||rows.length>400)return null;
   const get=(r,i,c)=>Array.isArray(r)?r[i]:r[c];let num=[],lab=[];
   cols.forEach((c,i)=>{const vals=rows.map(r=>get(r,i,c)),ok=vals.filter(v=>numOf(v)!==null).length;(ok>=0.8*vals.length?num:lab).push([i,c,new Set(vals.map(String)).size])});
   if(!num.length)return null;if(!lab.length){lab=[num[0]];num=num.slice(1)}
   const [li,lc]=lab.reduce((a,b)=>b[2]>a[2]?b:a);
-  const series=num.map(([i,c])=>({name:c,unit:(NUMISH.exec(String(get(rows[0],i,c)??""))||[])[2]||"",values:rows.map(r=>numOf(get(r,i,c))??0)})).filter(s=>new Set(s.values).size>1).slice(0,3);
+  const series=num.map(([i,c])=>({name:c,unit:(NUMISH.exec(String(get(rows[0],i,c)??""))||[])[2]||"",values:rows.map(r=>numOf(get(r,i,c))??0)})).filter((s,i,a)=>new Set(s.values).size>1&&(!RANKCOL.test(s.name.trim())||a.every(x=>RANKCOL.test(x.name.trim())))).slice(0,3);
+  if(!/\*\s*100(\.0+)?\b|\b100(\.0+)?\s*\*/.test(sql||""))series.forEach(s=>{if(!s.unit&&RATIO.test(s.name.trim())&&s.values.every(v=>Math.abs(v)<=1)){s.unit="%";s.values=s.values.map(v=>+(v*100).toPrecision(12))}});
   return series.length?{label:lc,labels:rows.map(r=>String(get(r,li,lc)??"")),series}:null;
 }
 const niceMax=m=>{if(m<=0)return 1;const p=Math.pow(10,Math.floor(Math.log10(m))),n=m/p;return (n<=1?1:n<=2?2:n<=2.5?2.5:n<=5?5:10)*p};
 const fmtV=v=>Math.abs(v)>=1e4?Math.round(v).toLocaleString():(Math.round(v*100)/100).toLocaleString();
 function chartSVG(sp,type){
-  if(!sp)return "";const n=sp.labels.length,k=sp.series.length,W=760,H=300,L=56,R=16,T=k>1?34:16,B=58,pw=W-L-R,ph=H-T-B;
-  const all=sp.series.flatMap(s=>s.values),lo=Math.min(0,...all),hi=niceMax(Math.max(...all));
-  const y=v=>T+ph-(v-lo)/(hi-lo||1)*ph,bw=pw/n,x=i=>L+bw*i+bw/2;
-  let g="";for(let t=0;t<=4;t++){const v=lo+(hi-lo)*t/4,yy=y(v);g+='<line x1="'+L+'" x2="'+(W-R)+'" y1="'+yy+'" y2="'+yy+'" class="cgrid"/><text x="'+(L-8)+'" y="'+(yy+4)+'" class="cax" text-anchor="end">'+fmtV(v)+"</text>"}
+  if(!sp)return "";const n=sp.labels.length,k=sp.series.length,top=s=>Math.max(...s.values.map(Math.abs)),big=sp.series.reduce((a,b)=>top(b)>top(a)?b:a);
+  // 크기가 20배 넘게 차이 나는 계열은 오른쪽 축에 그립니다. 두 축의 0은 같은 높이에 둡니다
+  const second=sp.series.map(s=>top(s)>0&&top(big)/top(s)>=20&&!(s.unit&&s.unit===big.unit)),dual=second.includes(true),ru=dual&&new Set(sp.series.filter((s,j)=>second[j]).map(s=>s.unit)).size===1?sp.series[second.indexOf(true)].unit:"",lu=sp.series.every((s,j)=>second[j]||s.unit==="%")?"%":"";
+  const W=760,H=300,L=56,R=dual?56:16,T=k>1?34:16,B=58,pw=W-L-R,ph=H-T-B;
+  const range=b=>{const v=sp.series.filter((s,j)=>second[j]===b).flatMap(s=>s.values);return [Math.min(0,...v),niceMax(Math.max(...v))]};
+  let [lo,hi]=range(false),[lo2,hi2]=dual?range(true):[lo,hi];if(dual){const z=Math.max(-lo/(hi-lo),-lo2/(hi2-lo2));lo=-z/(1-z)*hi;lo2=-z/(1-z)*hi2}
+  const y=(v,j)=>{const [a,b]=second[j]?[lo2,hi2]:[lo,hi];return T+ph-(v-a)/(b-a||1)*ph},bw=pw/n,x=i=>L+bw*i+bw/2;
+  let g="";for(let t=0;t<=4;t++){const v=lo+(hi-lo)*t/4,yy=y(v);g+='<line x1="'+L+'" x2="'+(W-R)+'" y1="'+yy+'" y2="'+yy+'" class="cgrid"/><text x="'+(L-8)+'" y="'+(yy+4)+'" class="cax" text-anchor="end">'+fmtV(v)+lu+"</text>";
+    if(dual){const u=lo2+(hi2-lo2)*t/4;g+='<text x="'+(W-R+8)+'" y="'+(yy+4)+'" class="cax" text-anchor="start">'+(Math.abs(u)<1?+u.toPrecision(2):fmtV(u))+esc(ru)+"</text>"}}
   const every=Math.max(1,Math.ceil(n/(pw/64))),rot=sp.labels.some(l=>l.length>6)&&n>6;
   sp.labels.forEach((l,i)=>{if(i%every)return;const t=l.length>14?l.slice(0,13)+"…":l;
     g+=rot?'<text class="cax" text-anchor="end" transform="translate('+x(i)+","+(T+ph+14)+') rotate(-30)">'+esc(t)+"</text>":'<text class="cax" text-anchor="middle" x="'+x(i)+'" y="'+(T+ph+18)+'">'+esc(t)+"</text>"});
   let m="";
   if(type==="bar"){const gw=Math.min(bw*0.72,64*k),w=Math.max(2,(gw-2*(k-1))/k);
-    sp.series.forEach((s,j)=>s.values.forEach((v,i)=>{const x0=x(i)-gw/2+j*(w+2),y0=y(Math.max(v,0)),y1=y(Math.min(v,0)),h=Math.max(1,y1-y0),r=Math.min(4,w/2,h);
+    sp.series.forEach((s,j)=>s.values.forEach((v,i)=>{const x0=x(i)-gw/2+j*(w+2),y0=y(Math.max(v,0),j),y1=y(Math.min(v,0),j),h=Math.max(1,y1-y0),r=Math.min(4,w/2,h);
       m+=v>=0?'<path class="cs'+(j+1)+'" d="M'+x0+","+(y0+h)+"V"+(y0+r)+"Q"+x0+","+y0+" "+(x0+r)+","+y0+"H"+(x0+w-r)+"Q"+(x0+w)+","+y0+" "+(x0+w)+","+(y0+r)+"V"+(y0+h)+'Z"/>'
         :'<rect class="cs'+(j+1)+'" x="'+x0+'" y="'+y0+'" width="'+w+'" height="'+h+'"/>'}))}
-  else sp.series.forEach((s,j)=>{m+='<polyline class="cl'+(j+1)+'" fill="none" points="'+s.values.map((v,i)=>x(i)+","+y(v)).join(" ")+'"/>';
-    if(n<=40)m+=s.values.map((v,i)=>'<circle class="cs'+(j+1)+' cdot" cx="'+x(i)+'" cy="'+y(v)+'" r="4"/>').join("")});
+  else sp.series.forEach((s,j)=>{m+='<polyline class="cl'+(j+1)+'" fill="none" points="'+s.values.map((v,i)=>x(i)+","+y(v,j)).join(" ")+'"/>';
+    if(n<=40)m+=s.values.map((v,i)=>'<circle class="cs'+(j+1)+' cdot" cx="'+x(i)+'" cy="'+y(v,j)+'" r="4"/>').join("")});
   const base='<line x1="'+L+'" x2="'+(W-R)+'" y1="'+y(0)+'" y2="'+y(0)+'" class="cbase"/>';
   const hits=sp.labels.map((l,i)=>'<rect class="chit" data-i="'+i+'" x="'+(L+bw*i)+'" y="'+T+'" width="'+bw+'" height="'+ph+'"/>').join("");
-  const legend=k>1?'<g>'+sp.series.map((s,j)=>'<rect class="cs'+(j+1)+'" x="'+(L+j*170)+'" y="6" width="12" height="12" rx="3"/><text class="clg" x="'+(L+j*170+18)+'" y="16">'+esc(s.name)+"</text>").join("")+"</g>"
+  const legend=k>1?'<g>'+sp.series.map((s,j)=>'<rect class="cs'+(j+1)+'" x="'+(L+j*170)+'" y="6" width="12" height="12" rx="3"/><text class="clg" x="'+(L+j*170+18)+'" y="16" data-name="'+esc(s.name)+'">'+esc(s.name)+(second[j]?(LANG==="en"?" (right axis)":" (오른쪽 축)"):"")+"</text>").join("")+"</g>"
     :'<text class="clg" x="'+L+'" y="'+(T-4)+'">'+esc(sp.series[0].name)+"</text>";
   return '<div class="cwrap" data-spec="'+esc(JSON.stringify({labels:sp.labels,series:sp.series.map(s=>({name:s.name,unit:s.unit,values:s.values}))}))+'"><svg viewBox="0 0 '+W+" "+H+'" role="img" aria-label="'+esc(sp.series.map(s=>s.name).join(", "))+" 차트\">"+legend+g+m+base+'<line class="cx" y1="'+T+'" y2="'+(T+ph)+'" x1="-9" x2="-9"/>'+hits+'</svg><div class="ctip" hidden></div></div>';
 }
@@ -4810,9 +4817,10 @@ api("api/knox/auto",{method:"POST",body:"{}"}).then(r=>{loadKnox();if(r.mode==="
     const table = svg.closest('.md') && svg.closest('.md').querySelector('.rvtable table'), slots = [...svg.querySelectorAll('.chit')];
     if (!table || !slots.length) return;
     const heads = [...table.querySelectorAll('thead th')].map(x => x.textContent.trim()), rows = [...table.querySelectorAll('tbody tr:not(.sum)')];
+    const nameOf = t => (t.dataset.name || t.textContent).trim(), spec = JSON.parse(svg.closest('.cwrap').dataset.spec);
     const one = [...svg.querySelectorAll('text')].find(t => heads.includes(t.textContent.trim()));
     const series = [1, 2, 3].map(n => { const box = svg.querySelector('rect.cs' + n); return { n, box, name: box ? box.nextElementSibling : n === 1 ? one : null, marks: [...svg.querySelectorAll('path.cs' + n + ',circle.cs' + n)] }; }).filter(s => s.marks.length && s.name);
-    const drop = series.length > 1 ? series.filter(s => RANK.test(s.name.textContent.trim())) : [];
+    const drop = series.length > 1 ? series.filter(s => RANK.test(nameOf(s.name))) : [];
     if (drop.length === series.length) drop.pop();
     drop.forEach(s => { s.marks.forEach(m => m.remove()); svg.querySelectorAll('polyline.cl' + s.n).forEach(m => m.remove()); if (s.box) s.box.remove(); s.name.remove(); });
     const left = series.filter(s => !drop.includes(s)), mid = i => Number(slots[i].getAttribute('x')) + Number(slots[i].getAttribute('width')) / 2;
@@ -4837,13 +4845,13 @@ api("api/knox/auto",{method:"POST",body:"{}"}).then(r=>{loadKnox();if(r.mode==="
       return used[i][used[i].length - 1];
     };
     left.forEach((s, k) => {
-      const col = heads.indexOf(s.name.textContent.trim());
+      const col = heads.indexOf(nameOf(s.name)), src = spec.series.find(x => x.name.trim() === nameOf(s.name)), unit = src && src.unit === '%' ? '%' : '';
       if (col < 0 || s.marks.length !== rows.length) return;
-      const vals = rows.map(r => num(r.children[col].textContent)), room = Number(slots[0].getAttribute('width')) / (s.marks[0].tagName === 'path' ? left.length : 1);
-      const full = vals.map(v => v.toLocaleString(LOCALE, { maximumFractionDigits: 2 })), wide = a => Math.max(...a.map(t => t.length)) * 5.4 + 3;
-      const text = wide(full) <= room ? full : vals.map(short);
+      const vals = unit && src.values.length === rows.length ? src.values : rows.map(r => num(r.children[col].textContent)), room = Number(slots[0].getAttribute('width')) / (s.marks[0].tagName === 'path' ? left.length : 1);
+      const full = vals.map(v => v.toLocaleString(LOCALE, Math.abs(v) < 1 ? { maximumSignificantDigits: 2 } : { maximumFractionDigits: 2 }) + unit), wide = a => Math.max(...a.map(t => [...t].reduce((n, c) => n + (/[가-힣%]/.test(c) ? 1.8 : 1), 0))) * 5.6 + 3;
+      const text = wide(full) <= room ? full : vals.map(v => short(v) + unit);
       const size = wide(text) <= room ? 9.5 : Math.max(6.5, 9.5 * room / wide(text));
-      if (size <= 6.5 && slots.length > 40) return;
+      if (size <= 6.5 && (slots.length > 40 || (left.length > 1 && s.marks[0].tagName === 'path'))) return;
       s.marks.forEach((m, i) => {
         if (!isFinite(vals[i])) return;
         const b = m.getBBox(), t = document.createElementNS('http://www.w3.org/2000/svg', 'text'), bar = m.tagName === 'path';
