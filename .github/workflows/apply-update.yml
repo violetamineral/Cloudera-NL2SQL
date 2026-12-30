@@ -1,0 +1,62 @@
+name: Apply update
+on:
+  push:
+    paths: ['.github/workflows/apply-update.yml']
+permissions:
+  contents: write
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          cat > /tmp/fix.py <<'FIX_END'
+          import sys
+          f=sys.argv[1]; s=open(f,encoding='utf8').read()
+          def r(a,b):
+              global s; assert s.count(a)==1,(s.count(a),a[:70]); s=s.replace(a,b)
+          # 1) 비율은 %로
+          r("""function chartSpec(cols,rows){
+          ""","""const RANKCOL=/^(순위|순번|번호|rank|ranking|no|rn|row_num)$/i,RATIO=/(율|률|비중|비율|_rate|_ratio|\\brate|\\bratio)$/i;
+          function chartSpec(cols,rows,sql){  // 0~1 로 저장된 비율은 %로 바꿉니다. SQL 이 이미 100을 곱했으면 그대로 둡니다
+          """)
+          r("""values:rows.map(r=>numOf(get(r,i,c))??0)})).filter(s=>new Set(s.values).size>1).slice(0,3);
+          ""","""values:rows.map(r=>numOf(get(r,i,c))??0)})).filter((s,i,a)=>new Set(s.values).size>1&&(!RANKCOL.test(s.name.trim())||a.every(x=>RANKCOL.test(x.name.trim())))).slice(0,3);
+            if(!/\\*\\s*100(\\.0+)?\\b|\\b100(\\.0+)?\\s*\\*/.test(sql||""))series.forEach(s=>{if(!s.unit&&RATIO.test(s.name.trim())&&s.values.every(v=>v>=0&&v<=1)){s.unit="%";s.values=s.values.map(v=>+(v*100).toPrecision(12))}});
+          """)
+          r("const spec=chartSpec(disp.cols,disp.rows),","const spec=chartSpec(disp.cols,disp.rows,sql),")
+          # 2) 오른쪽 축
+          r("""k=sp.series.length,W=760,H=300,L=56,R=16,T""","""k=sp.series.length,top=s=>Math.max(...s.values.map(Math.abs)),big=sp.series.reduce((a,b)=>top(b)>top(a)?b:a);
+            // 크기가 20배 넘게 차이 나는 계열은 오른쪽 축에 그립니다. 두 축의 0은 같은 높이에 둡니다
+            const second=sp.series.map(s=>top(s)>0&&top(big)/top(s)>=20&&!(s.unit&&s.unit===big.unit)),dual=second.includes(true),ru=dual&&new Set(sp.series.filter((s,j)=>second[j]).map(s=>s.unit)).size===1?sp.series[second.indexOf(true)].unit:"";
+            const W=760,H=300,L=56,R=dual?56:16,T""")
+          r("""  const all=sp.series.flatMap(s=>s.values),lo=Math.min(0,...all),hi=niceMax(Math.max(...all));
+            const y=v=>T+ph-(v-lo)/(hi-lo||1)*ph,bw""","""  const range=b=>{const v=sp.series.filter((s,j)=>second[j]===b).flatMap(s=>s.values);return [Math.min(0,...v),niceMax(Math.max(...v))]};
+            let [lo,hi]=range(false),[lo2,hi2]=dual?range(true):[lo,hi];if(dual){const z=Math.max(-lo/(hi-lo),-lo2/(hi2-lo2));lo=-z/(1-z)*hi;lo2=-z/(1-z)*hi2}
+            const y=(v,j)=>{const [a,b]=second[j]?[lo2,hi2]:[lo,hi];return T+ph-(v-a)/(b-a||1)*ph},bw""")
+          r("""class="cax" text-anchor="end">'+fmtV(v)+"</text>"}""","""class="cax" text-anchor="end">'+fmtV(v)+"</text>";
+              if(dual){const u=lo2+(hi2-lo2)*t/4;g+='<text x="'+(W-R+8)+'" y="'+(yy+4)+'" class="cax" text-anchor="start">'+(Math.abs(u)<1?+u.toPrecision(2):fmtV(u))+esc(ru)+"</text>"}}""")
+          r("y0=y(Math.max(v,0)),y1=y(Math.min(v,0))","y0=y(Math.max(v,0),j),y1=y(Math.min(v,0),j)")
+          r("""x(i)+","+y(v)).join(" ")""","""x(i)+","+y(v,j)).join(" ")""")
+          r("""cy="'+y(v)+'" r="4\"""","""cy="'+y(v,j)+'" r="4\"""")
+          r("""<text class="clg" x="'+(L+j*170+18)+'" y="16">'+esc(s.name)+"</text>\"""","""<text class="clg" x="'+(L+j*170+18)+'" y="16" data-name="'+esc(s.name)+'">'+esc(s.name)+(second[j]?(LANG==="en"?" (right axis)":" (오른쪽 축)"):"")+"</text>\"""")
+          # 3) 값 글자
+          r("const one = [...svg.querySelectorAll('text')]","const nameOf = t => (t.dataset.name || t.textContent).trim(), spec = JSON.parse(svg.closest('.cwrap').dataset.spec);\n    const one = [...svg.querySelectorAll('text')]")
+          r("RANK.test(s.name.textContent.trim())","RANK.test(nameOf(s.name))")
+          r("const col = heads.indexOf(s.name.textContent.trim());","const col = heads.indexOf(nameOf(s.name)), src = spec.series.find(x => x.name.trim() === nameOf(s.name)), unit = src && src.unit === '%' ? '%' : '';")
+          r("const vals = rows.map(r => num(r.children[col].textContent)),","const vals = unit && src.values.length === rows.length ? src.values : rows.map(r => num(r.children[col].textContent)),")
+          r("const full = vals.map(v => v.toLocaleString(LOCALE, { maximumFractionDigits: 2 })),","const full = vals.map(v => v.toLocaleString(LOCALE, Math.abs(v) < 1 ? { maximumSignificantDigits: 2 } : { maximumFractionDigits: 2 }) + unit),")
+          r("vals.map(short);","vals.map(v => short(v) + unit);")
+          r("s.values.every(v=>v>=0&&v<=1)","s.values.every(v=>Math.abs(v)<=1)")
+          r("wide = a => Math.max(...a.map(t => t.length)) * 5.4 + 3;","wide = a => Math.max(...a.map(t => [...t].reduce((n, c) => n + (/[가-힣%]/.test(c) ? 1.8 : 1), 0))) * 5.6 + 3;")
+          r("""sp.series[second.indexOf(true)].unit:"";""","""sp.series[second.indexOf(true)].unit:"",lu=sp.series.every((s,j)=>second[j]||s.unit==="%")?"%":"";""")
+          r("""text-anchor="end">'+fmtV(v)+"</text>";""","""text-anchor="end">'+fmtV(v)+lu+"</text>";""")
+          r("if (size <= 6.5 && slots.length > 40) return;","if (size <= 6.5 && (slots.length > 40 || (left.length > 1 && s.marks[0].tagName === 'path'))) return;")
+          open(f,'w',encoding='utf8').write(s)
+          FIX_END
+          python3 /tmp/fix.py app.py
+          sha256sum app.py | grep -E '^(83c0dac207a1506e34803831c39c011362aa76bb9b6bfbe56d98a6612a5be2b5|05fa0d853c29d835bacd3693c44415ac7147afa8be47e89973cb94f0bd849504) '
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "Use a right axis for small values and show ratios as percent"
+          git push
